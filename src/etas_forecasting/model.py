@@ -158,7 +158,7 @@ def _omori_tail(tau, c, p):
     return v, (p - 1) * (tau / c) * base ** (-p), -(p - 1) * np.log(base) * v
 
 
-def nll(theta, w, u_t, bg_count):
+def nll(theta, w, u_t, bg_count, extra=None):
     """Negative log-likelihood and its gradient on the log scale.
 
     Args:
@@ -166,6 +166,7 @@ def nll(theta, w, u_t, bg_count):
         w: Window.
         u_t: Background density at the target events (per km^2 per day).
         bg_count: Expected background events in the window when mu = 1.
+        extra: If a dict, receives lambda at the target events under "lam".
 
     Returns:
         (value, gradient).
@@ -186,6 +187,8 @@ def nll(theta, w, u_t, bg_count):
                   np.sum(wt * (-1 + p * w.tau / (c + w.tau))), np.sum(wt * (1 - (p - 1) * lt)),
                   np.sum(wt * sdf), np.sum(wt * (1 - (q - 1) * lz)), np.sum(wt * ga * mj * sdf)])
     ll = np.log(lam).sum()
+    if extra is not None:
+        extra["lam"] = lam
 
     m = w.m
     k = A * np.exp(al * m)
@@ -201,7 +204,7 @@ def nll(theta, w, u_t, bg_count):
     return -(ll - integral), -(g - gi)
 
 
-def nll_tapered(theta, w, u_t, bg_count, step=1e-5):
+def nll_tapered(theta, w, u_t, bg_count, step=1e-5, extra=None):
     """Negative log-likelihood and gradient for the tapered time kernel.
 
     The gradient is analytic for the six parameters outside the time kernel and
@@ -226,6 +229,8 @@ def nll_tapered(theta, w, u_t, bg_count, step=1e-5):
         return h, lam, dg, -(np.log(lam).sum() - mu * bg_count - np.sum(k * dg * F))
 
     h, lam, dg, f = value(P)
+    if extra is not None:
+        extra["lam"] = lam
     wt = h / lam[w.pi]
     sdf = -1 + q * z / (1 + z)
     each = k * dg * F
@@ -243,18 +248,123 @@ def nll_tapered(theta, w, u_t, bg_count, step=1e-5):
     return f, grad
 
 
-def objective(theta, w, u_t, bg_count):
-    return (nll_tapered if len(theta) == 9 else nll)(theta, w, u_t, bg_count)
+def objective(theta, w, u_t, bg_count, extra=None):
+    return (nll_tapered if len(theta) == 9 else nll)(theta, w, u_t, bg_count, extra=extra)
 
 
-def intensity_parts(theta, w, u_t):
+class Periods:
+    """Calendar periods with their own factor r_k, the first fixed at one.
+
+    mode "background": the background part of lambda becomes mu r_k u(x, y) in
+    period k. mode "all": the whole intensity is multiplied by r_k in period k,
+    as a change in catalog magnitudes or detection would do. The factors are
+    extra parameters, optimized as log r_k after the ETAS ones.
+    """
+
+    def __init__(self, edges, w, mode="background"):
+        assert mode in ("background", "all")
+        self.mode = mode
+        self.edges = np.asarray(edges, float)
+        assert self.edges[0] <= w.t1 and self.edges[-1] >= w.t2
+        self.K = len(self.edges) - 1
+        self.idx = np.searchsorted(self.edges, w.ev.t[w.tgt], side="right") - 1
+        self.n = np.bincount(self.idx, minlength=self.K)
+        ce = np.clip(self.edges, w.t1, w.t2)
+        self.days = np.diff(ce)
+        # Lags from each trigger to the start and end of each period, inside the window.
+        self.ts = np.clip(ce[:-1, None] - w.ev.t[None, :], 0, None)
+        self.te = np.clip(ce[1:, None] - w.ev.t[None, :], 0, None)
+
+    def factors(self, theta, n_base):
+        return np.exp(np.r_[0.0, theta[n_base:]])
+
+    def days_before(self, t, r):
+        """Integral of r over [edges[0], t) for each t, in days."""
+        t = np.asarray(t, float)
+        lo, hi = self.edges[:-1], self.edges[1:]
+        return np.sum(r * np.clip(np.minimum(t[:, None], hi) - lo, 0, None), axis=1)
+
+
+def n_base(theta_or_len, periods):
+    n = theta_or_len if isinstance(theta_or_len, int) else len(theta_or_len)
+    return n - (periods.K - 1 if periods is not None else 0)
+
+
+def objective_periods(theta, w, u_t, bg_rate, periods, nb):
+    """Objective with period factors. bg_rate is expected background events per day at mu = 1."""
+    if periods.mode == "all":
+        return nll_all(theta, w, u_t, bg_rate, periods, nb)
+    base, r = theta[:nb], periods.factors(theta, nb)
+    ut = u_t * r[periods.idx]
+    extra = {}
+    f, g = objective(base, w, ut, bg_rate * np.sum(r * periods.days), extra=extra)
+    mu = np.exp(base[0])
+    gr = (np.bincount(periods.idx, mu * ut / extra["lam"], minlength=periods.K)
+          - mu * bg_rate * r * periods.days)
+    return f, np.r_[g, -gr[1:]]
+
+
+def nll_all(theta, w, u_t, bg_rate, periods, nb):
+    """Objective when the whole intensity carries the period factor (untapered kernel only).
+
+    lambda_i is multiplied by r_k for targets in period k, so the weights h / lambda,
+    and with them the data-term gradients of the ETAS parameters, are unchanged.
+    The integral splits by period.
+    """
+    if nb != len(NAMES):
+        raise ValueError("period factors on the whole intensity need the untapered kernel")
+    base, r = theta[:nb], periods.factors(theta, nb)
+    P = from_theta(base)
+    mu, A, al, c, p, D, q, ga = (P[k] for k in NAMES)
+    mj = w.m[w.pj]
+    lt = np.log1p(w.tau / c)
+    lsig = np.log(D) + ga * mj
+    z = w.r2 * np.exp(-lsig)
+    lz = np.log1p(z)
+    h = np.exp(np.log(A) + al * mj + np.log(p - 1) - np.log(c) - p * lt
+               + np.log(q - 1) - np.log(np.pi) - lsig - q * lz)
+    lam = mu * u_t + np.bincount(w.pi, h, minlength=w.n_t)
+    wt = h / lam[w.pi]
+    sdf = -1 + q * z / (1 + z)
+    g = np.array([np.sum(mu * u_t / lam), wt.sum(), np.sum(wt * al * mj),
+                  np.sum(wt * (-1 + p * w.tau / (c + w.tau))), np.sum(wt * (1 - (p - 1) * lt)),
+                  np.sum(wt * sdf), np.sum(wt * (1 - (q - 1) * lz)), np.sum(wt * ga * mj * sdf)])
+    ll = np.log(lam).sum() + np.sum(periods.n * np.log(r))
+
+    m = w.m
+    k = A * np.exp(al * m)
+    vs, vs_c, vs_p = _omori_tail(periods.ts, c, p)
+    ve, ve_c, ve_p = _omori_tail(periods.te, c, p)
+    dk = vs - ve                                        # (K, n) time mass per period
+    dg, dg_c, dg_p = r @ dk, r @ (vs_c - ve_c), r @ (vs_p - ve_p)
+    F, F_ls, F_q = kernel_mass(w.start, w.end, D * np.exp(ga * m), q)
+    bg_k = mu * bg_rate * periods.days
+    each = k * dg * F
+    integral = np.sum(r * bg_k) + each.sum()
+    gi = np.array([np.sum(r * bg_k), each.sum(), np.sum(each * al * m), np.sum(k * dg_c * F),
+                   np.sum(k * dg_p * F), np.sum(k * dg * F_ls), np.sum(k * dg * F_q),
+                   np.sum(k * dg * F_ls * ga * m)])
+    gr = periods.n - r * (bg_k + dk @ (k * F))
+    return -(ll - integral), -np.r_[g - gi, gr[1:]]
+
+
+def intensity_parts(theta, w, u_t, periods=None):
     """(background part mu u, triggered part) of lambda at each target event."""
+    scale = 1.0
+    if periods is not None:
+        nb = n_base(theta, periods)
+        r_t = periods.factors(theta, nb)[periods.idx]
+        if periods.mode == "all":
+            scale = r_t
+        else:
+            u_t = u_t * r_t
+        theta = theta[:nb]
     P = from_theta(theta)
     mj = w.m[w.pj]
     sig = P["D"] * np.exp(P["gamma"] * mj)
     h = (P["A"] * np.exp(P["alpha"] * mj) * np.exp(log_g(P, w.tau))
          * (P["q"] - 1) / (np.pi * sig) * (1 + w.r2 / sig) ** (-P["q"]))
-    return P["mu"] * u_t, np.bincount(w.pi, h, minlength=w.n_t)
+    return scale * P["mu"] * u_t, scale * np.bincount(w.pi, h, minlength=w.n_t)
 
 
 class Background:
@@ -292,7 +402,7 @@ class Background:
         return days / self.T * np.sum(phi * self.mass)
 
 
-def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print):
+def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print, periods=None):
     """Alternates smoothing and maximum likelihood until phi settles.
 
     Args:
@@ -304,30 +414,46 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print):
         tol: Stop when no phi_i moves by more than this.
         maxiter: Most optimizer iterations per round.
         log: Line logger.
+        periods: Optional Periods, one background factor per period.
 
     Returns:
         dict with theta, params, nll, rounds, converged, and per-round history.
     """
     theta = to_theta(init or INIT)
     tapered = is_tapered(theta)
-    bounds = BOUNDS_TAPERED if tapered else BOUNDS
+    bounds = list(BOUNDS_TAPERED if tapered else BOUNDS)
     names = NAMES + (("tau",) if tapered else ())
+    nb = len(theta)
+    if periods is not None:
+        theta = np.r_[theta, np.zeros(periods.K - 1)]
+        bounds += [(np.log(0.05), np.log(20.0))] * (periods.K - 1)
+        names += tuple(f"r{k}" for k in range(1, periods.K))
+
+    def obj(th, u_t):
+        if periods is None:
+            return objective(th, w, u_t, bg.expected(w.t2 - w.t1))
+        return objective_periods(th, w, u_t, bg.expected(1.0), periods, nb)
+
+    def named(th):
+        P = from_theta(th[:nb])
+        if periods is not None:
+            P.update({f"r{k}": float(v) for k, v in enumerate(periods.factors(th, nb)[1:], 1)})
+        return P
     Z = bg.kernel_matrix(w.x_t, w.y_t)
     history, converged, rnd = [], False, 0
     for rnd in range(1, outer_max + 1):
         u_t = Z @ bg.phi / bg.T
-        bgc = bg.expected(w.t2 - w.t1)
         state = {"it": 0, "f": np.nan, "t0": time.time()}
 
         def fun(th):
-            f, gr = objective(th, w, u_t, bgc)
+            f, gr = obj(th, u_t)
             state["f"] = f
             return f, gr
 
         def cb(th):
             state["it"] += 1
             dt = (time.time() - state["t0"]) / state["it"]
-            P = from_theta(th)
+            P = named(th)
             log(f"  round {rnd} iter {state['it']:3d}  nll {state['f']:.4f}  "
                 + " ".join(f"{k}={P[k]:.4g}" for k in names)
                 + f"  {dt:.2f} s/iter  ETA <= {dt * (maxiter - state['it']):.0f} s")
@@ -335,7 +461,7 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print):
         res = minimize(fun, theta, jac=True, method="L-BFGS-B", bounds=bounds, callback=cb,
                        options={"maxiter": maxiter, "ftol": 1e-12, "gtol": 1e-6})
         theta = res.x
-        bpart, tpart = intensity_parts(theta, w, u_t)
+        bpart, tpart = intensity_parts(theta, w, u_t, periods)
         phi_new = bpart / (bpart + tpart)
         change = float(np.max(np.abs(phi_new - bg.phi)))
         bg.phi = phi_new
@@ -344,7 +470,7 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print):
         history.append({"round": rnd, "nll": float(res.fun), "iters": int(res.nit),
                         "opt_ok": bool(res.success), "opt_msg": str(res.message),
                         "max_phi_change": change, "background_share": float(phi_new.mean()),
-                        "at_bound": at_bound, "params": from_theta(theta)})
+                        "at_bound": at_bound, "params": named(theta)})
         log(f"round {rnd}: nll {res.fun:.4f}, {res.nit} iters ({res.message}), "
             f"max phi change {change:.2e}, background share {phi_new.mean():.3f}"
             + (f", AT BOUND {at_bound}" if at_bound else ""))
@@ -353,12 +479,12 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print):
             break
     # Final likelihood with the settled phi.
     u_t = Z @ bg.phi / bg.T
-    f, _ = objective(theta, w, u_t, bg.expected(w.t2 - w.t1))
-    return {"theta": theta, "params": from_theta(theta), "nll": float(f), "rounds": rnd,
+    f, _ = obj(theta, u_t)
+    return {"theta": theta, "params": named(theta), "nll": float(f), "rounds": rnd,
             "converged": converged, "history": history}
 
 
-def transformed_times(theta, w, u_t_integral_rate):
+def transformed_times(theta, w, u_t_integral_rate, periods=None):
     """Expected number of target events from t1 to each target event's time.
 
     For a correct model these are a unit-rate Poisson process.
@@ -367,22 +493,40 @@ def transformed_times(theta, w, u_t_integral_rate):
         theta: Parameters.
         w: Window.
         u_t_integral_rate: Expected background events per day at mu = 1.
+        periods: Optional Periods; the background then follows the period factors.
 
     Returns:
         Array over the target events.
     """
+    ti = w.ev.t[w.tgt]
+    r = None
+    if periods is not None:
+        nb = n_base(theta, periods)
+        r = periods.factors(theta, nb)
+        theta = theta[:nb]
+        bg_days = periods.days_before(ti, r) - periods.days_before([w.t1], r)[0]
+    else:
+        bg_days = ti - w.t1
     P = from_theta(theta)
     m = w.m
     k = P["A"] * np.exp(P["alpha"] * m)
     F, _, _ = kernel_mass(w.start, w.end, P["D"] * np.exp(P["gamma"] * m), P["q"])
-    ti = w.ev.t[w.tgt]
-    out = P["mu"] * u_t_integral_rate * (ti - w.t1)
+    out = P["mu"] * u_t_integral_rate * bg_days
     tab = _taper_table(P["c"], P["p"], P["tau"]) if "tau" in P else None
-    cs = time_cdf(P, w.tau_s, tab)
-    for s in range(0, len(ti), 500):
-        tau = np.maximum(ti[s:s + 500, None] - w.ev.t[None, :], 0.0)
-        cv = time_cdf(P, tau, tab)
-        out[s:s + 500] += np.sum(k * F * np.maximum(cv - cs, 0.0), axis=1)
+    if periods is None or periods.mode == "background":
+        cs = time_cdf(P, w.tau_s, tab)
+        for s in range(0, len(ti), 500):
+            tau = np.maximum(ti[s:s + 500, None] - w.ev.t[None, :], 0.0)
+            cv = time_cdf(P, tau, tab)
+            out[s:s + 500] += np.sum(k * F * np.maximum(cv - cs, 0.0), axis=1)
+        return out
+    ce = np.clip(periods.edges, w.t1, w.t2)
+    for y in range(periods.K):
+        cs = time_cdf(P, np.maximum(ce[y] - w.ev.t, 0.0), tab)
+        for s in range(0, len(ti), 500):
+            upper = np.minimum(ti[s:s + 500], ce[y + 1])[:, None]
+            cv = time_cdf(P, np.maximum(upper - w.ev.t[None, :], 0.0), tab)
+            out[s:s + 500] += r[y] * np.sum(k * F * np.maximum(cv - cs, 0.0), axis=1)
     return out
 
 

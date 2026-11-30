@@ -134,3 +134,60 @@ def test_tapered_fit_runs_on_synthetic(synthetic):
     res = model.fit(w, bg, init=model.INIT_TAPERED, log=lambda s: None, outer_max=15)
     assert res["converged"] and "tau" in res["params"]
     assert abs(res["params"]["alpha"] - TRUE["alpha"]) < 0.25
+
+
+@pytest.mark.parametrize("tapered", [False, True])
+def test_period_factors_gradient_and_reduction(synthetic, tapered):
+    ev, reg = synthetic
+    ev = ev.subset(ev.t < 400)
+    w = model.Window(ev, 3.5, 100.0, 400.0, reg, n_theta=36)
+    bg = model.Background(w.x_t, w.y_t, 300.0, reg, n_theta=36)
+    u_t = bg.kernel_matrix(w.x_t, w.y_t) @ bg.phi / bg.T
+    per = model.Periods([100.0, 200.0, 300.0, 400.0], w)
+    par = dict(mu=0.6, A=0.4, alpha=1.2, c=0.02, p=1.2, D=30, q=1.5, gamma=0.6)
+    if tapered:
+        par["tau"] = 200.0
+    base = model.to_theta(par)
+    nb = len(base)
+    # All factors one: the same objective as without periods.
+    f1, _ = model.objective_periods(np.r_[base, 0.0, 0.0], w, u_t, bg.expected(1.0), per, nb)
+    f0, _ = model.objective(base, w, u_t, bg.expected(300.0))
+    assert abs(f1 - f0) < 1e-8 * abs(f0)
+    th = np.r_[base, np.log(0.5), np.log(1.7)]
+    _, g = model.objective_periods(th, w, u_t, bg.expected(1.0), per, nb)
+    for i in [0, 1, nb, nb + 1]:
+        e = np.zeros_like(th)
+        e[i] = 1e-6
+        fd = (model.objective_periods(th + e, w, u_t, bg.expected(1.0), per, nb)[0]
+              - model.objective_periods(th - e, w, u_t, bg.expected(1.0), per, nb)[0]) / 2e-6
+        assert abs(fd - g[i]) < 1e-4 * max(1, abs(fd)), (i, fd, g[i])
+    # Transformed times stay nondecreasing with the factors.
+    Lam = model.transformed_times(th, w, bg.expected(1.0), per)
+    assert np.all(np.diff(Lam) >= 0)
+
+
+def test_whole_intensity_factors_gradient_and_reduction(synthetic):
+    ev, reg = synthetic
+    ev = ev.subset(ev.t < 400)
+    w = model.Window(ev, 3.5, 100.0, 400.0, reg, n_theta=36)
+    bg = model.Background(w.x_t, w.y_t, 300.0, reg, n_theta=36)
+    u_t = bg.kernel_matrix(w.x_t, w.y_t) @ bg.phi / bg.T
+    per = model.Periods([0.0, 150.0, 300.0, 500.0], w, mode="all")
+    base = model.to_theta(dict(mu=0.6, A=0.4, alpha=1.2, c=0.02, p=1.2, D=30, q=1.5, gamma=0.6))
+    nb = len(base)
+    f1, _ = model.objective_periods(np.r_[base, 0.0, 0.0], w, u_t, bg.expected(1.0), per, nb)
+    f0, _ = model.objective(base, w, u_t, bg.expected(300.0))
+    assert abs(f1 - f0) < 1e-8 * abs(f0)
+    th = np.r_[base, np.log(0.5), np.log(1.7)]
+    f, g = model.objective_periods(th, w, u_t, bg.expected(1.0), per, nb)
+    for i in range(len(th)):
+        e = np.zeros_like(th)
+        e[i] = 1e-6
+        fd = (model.objective_periods(th + e, w, u_t, bg.expected(1.0), per, nb)[0]
+              - model.objective_periods(th - e, w, u_t, bg.expected(1.0), per, nb)[0]) / 2e-6
+        assert abs(fd - g[i]) < 1e-4 * max(1, abs(fd)), (i, fd, g[i])
+    # The compensator at the window end equals the likelihood's integral term.
+    bpart, tpart = model.intensity_parts(th, w, u_t, per)
+    total = np.sum(np.log(bpart + tpart)) + f
+    Lam = model.transformed_times(th, w, bg.expected(1.0), per)
+    assert np.all(np.diff(Lam) >= 0) and Lam[-1] <= total + 1e-9

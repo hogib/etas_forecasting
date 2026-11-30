@@ -111,15 +111,28 @@ def fit_cmd(a):
     bg = model.Background(w.x_t, w.y_t, t2 - t1, region, n_p=a.n_p, eps=a.eps,
                           n_theta=a.n_theta)
     t0 = time.time()
-    res = model.fit(w, bg, init=model.INIT_TAPERED if a.taper else model.INIT,
+    periods = None
+    if a.yearly_background and a.yearly_catalog:
+        log("--yearly-background and --yearly-catalog exclude each other")
+        return 1
+    if a.yearly_background or a.yearly_catalog:
+        ed = pd.date_range(a.fit_start, a.fit_end, freq="YS")
+        if str(ed[0].date()) != a.fit_start or str(ed[-1].date()) != a.fit_end:
+            log("--yearly-background needs a window from 1 January to 1 January")
+            return 1
+        mode = "all" if a.yearly_catalog else "background"
+        periods = model.Periods(protocol.to_days(ed.to_numpy("datetime64[s]")), w, mode)
+        log(f"factor per calendar year on the {'whole intensity' if mode == 'all' else 'background'}"
+            f", {periods.K} periods, first fixed at 1")
+    res = model.fit(w, bg, init=model.INIT_TAPERED if a.taper else model.INIT, periods=periods,
                     outer_max=a.outer_max, log=log)
     log(f"fit done in {time.time() - t0:.0f} s, converged={res['converged']}, "
         f"nll {res['nll']:.3f}")
 
     # Diagnostics on the fit window.
     u_t = bg.density(w.x_t, w.y_t)
-    bpart, tpart = model.intensity_parts(res["theta"], w, u_t)
-    Lam = model.transformed_times(res["theta"], w, bg.expected(1.0))
+    bpart, tpart = model.intensity_parts(res["theta"], w, u_t, periods)
+    Lam = model.transformed_times(res["theta"], w, bg.expected(1.0), periods)
     gaps = np.diff(np.r_[0.0, Lam])
     from scipy.stats import kstest
     ks = kstest(gaps, "expon")
@@ -206,6 +219,10 @@ def score_cmd(a):
     if w.n_t == 0:
         print("no events in the scoring window", file=sys.stderr)
         return 1
+    if "r1" in s["params"]:
+        print("a fit with yearly background factors has no factor for later years; "
+              "not scored", file=sys.stderr)
+        return 1
     theta = model.to_theta(s["params"])
     u_t = bg.density(w.x_t, w.y_t)
     f, _ = model.objective(theta, w, u_t, bg.expected(t2 - t1))
@@ -251,6 +268,7 @@ def areas_cmd(a):
     run = Path(a.run)
     s, st, region, w, bg = _rebuild_fit(run)
     P = s["params"]
+    r_year = np.r_[1.0, [P[f"r{k}"] for k in range(1, 99) if f"r{k}" in P]]
     years = pd.date_range(st.fit_start, st.fit_end, freq="YS")
     ty = protocol.to_days(years.to_numpy("datetime64[s]"))
     ev = w.ev
@@ -275,7 +293,11 @@ def areas_cmd(a):
                 cdf = (model.time_cdf(P, lag1, table) - model.time_cdf(P, lag0, table))
                 cdf = np.where(ev.t < y1, cdf, 0.0)
                 e_trig = float(np.sum(k * cdf * mass_trig))
-                e_bg = float(P["mu"] * (y1 - y0) / bg.T * np.sum(bg.phi * mass_bg))
+                ky = int(ylab.year) - int(years[0].year)
+                r_y = r_year[ky] if len(r_year) > 1 else 1.0
+                e_bg = float(r_y * P["mu"] * (y1 - y0) / bg.T * np.sum(bg.phi * mass_bg))
+                if getattr(st, "yearly_catalog", False):
+                    e_trig *= r_y
                 sel = inside & (ti >= y0) & (ti < y1)
                 types = pd.Series(mt[sel]).value_counts().to_dict()
                 rows.append({"area": f"{lo0:g}-{lo1:g}E {la0:g}-{la1:g}N",
@@ -402,6 +424,10 @@ def main(argv=None):
     f.add_argument("--outer-max", type=int, default=25)
     f.add_argument("--taper", action="store_true",
                    help="Omori decay with an exponential cutoff time (a ninth parameter)")
+    f.add_argument("--yearly-background", action="store_true",
+                   help="one background factor per calendar year, the first fixed at 1")
+    f.add_argument("--yearly-catalog", action="store_true",
+                   help="one factor per calendar year on the whole intensity, the first fixed at 1")
     f.add_argument("--out", required=True)
     f.set_defaults(func=fit_cmd)
 
