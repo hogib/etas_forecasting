@@ -191,3 +191,20 @@ def test_whole_intensity_factors_gradient_and_reduction(synthetic):
     total = np.sum(np.log(bpart + tpart)) + f
     Lam = model.transformed_times(th, w, bg.expected(1.0), per)
     assert np.all(np.diff(Lam) >= 0) and Lam[-1] <= total + 1e-9
+
+
+def test_cells_tile_the_target_box_and_masses_add_up():
+    from etas_forecasting import labels
+    cells = labels.cells_in_box()
+    assert len(cells) == 12 * 38 and cells[0]["cell"] == "r01c01"
+    region = geo.Region.box(protocol.TARGET_BOX)
+    lon = np.array([35.0, 26.1, 44.9, 40.0, 30.0])
+    lat = np.array([39.0, 36.1, 41.9, 42.3, 38.26])
+    x, y = geo.project(lon, lat)
+    sig, q = np.array([5.0, 50.0, 400.0, 30.0, 2.0]), 2.0
+    reach = np.sqrt(sig * (labels.TAIL_MASS ** (-1 / (q - 1)) - 1))
+    M = labels.cell_masses(cells, x, y, reach,
+                           lambda s, e, sel: model.kernel_mass(s, e, sig[sel], q)[0], n_theta=72)
+    start, end = region.ray_segments(x, y, 72)
+    F = model.kernel_mass(start, end, sig, q)[0]
+    assert np.all(np.abs(M.sum(1) - F) < 2 * labels.TAIL_MASS + 1e-3), (M.sum(1), F)

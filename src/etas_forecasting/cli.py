@@ -1,4 +1,4 @@
-"""etas-forecasting {check-catalog, fit, score, plot, areas}.
+"""etas-forecasting {check-catalog, fit, score, plot, areas, labels}.
 
     etas-forecasting check-catalog --catalog data/catalog/X.csv --out runs/catalog_check
     etas-forecasting fit --catalog X.csv --mag-min 3.5 --fit-start 2009-01-01 \
@@ -6,6 +6,7 @@
     etas-forecasting score --run runs/m35_2012 --end 2014-01-01
     etas-forecasting plot --run runs/m35 --out lab_report/figures
     etas-forecasting areas --run runs/m35
+    etas-forecasting labels --run runs/m35 --out runs/m35/labels
 
 Every command refuses windows that reach past 2014-01-01 (validation and test).
 Outputs go to a temporary name first; provenance.json is written last.
@@ -23,7 +24,7 @@ import numpy as np
 import pandas as pd
 import scipy
 
-from etas_forecasting import catalog, geo, model, protocol
+from etas_forecasting import catalog, geo, labels, model, protocol
 
 
 def _git_commit():
@@ -324,6 +325,73 @@ def areas_cmd(a):
     return 0
 
 
+def labels_cmd(a):
+    """Observed and expected counts per 0.5 degree cell and day of a fit window, and
+    contrast-label diagnostics on windows of --window days."""
+    run = Path(a.run)
+    out = _fresh_dir(a.out)
+    s, st, region, w, bg = _rebuild_fit(run)
+    P = s["params"]
+    cells = labels.cells_in_box()
+    days = pd.date_range(st.fit_start, st.fit_end, freq="D")
+    edges = protocol.to_days(days.to_numpy("datetime64[s]")).astype(float)
+    factors, mode = None, None
+    if "r1" in P:
+        mode = "all" if getattr(st, "yearly_catalog", False) else "background"
+        r = np.r_[1.0, [P[f"r{k}"] for k in range(1, 99) if f"r{k}" in P]]
+        factors = r[days[:-1].year - days[0].year]
+    t0 = time.time()
+    E_bg, E_tr = labels.expected_counts(P, w, bg, cells, edges, factors, mode, st.n_theta)
+    O, outside = labels.observed_counts(w, cells, edges)
+    E = E_bg + E_tr
+    print(f"{len(cells)} cells x {O.shape[1]} days in {time.time() - t0:.0f} s; "
+          f"{O.sum()} events in cells, {outside} outside")
+    # Totals per year against the fit's own yearly expectation.
+    yr = days[:-1].year.to_numpy()
+    per_year = {int(y): (int(O[:, yr == y].sum()), float(E[:, yr == y].sum())) for y in np.unique(yr)}
+    print("per year observed / expected:", {y: (o, round(e, 1)) for y, (o, e) in per_year.items()})
+    ref = None
+    if "yearly" in s:
+        ref = s["yearly"]["expected"]
+    elif (run / "areas.json").exists():
+        ref = json.loads((run / "areas.json").read_text()).get("expected_per_year_all_areas")
+    check = None if ref is None else float(np.max(np.abs(
+        np.array([e for _, e in per_year.values()]) - np.asarray(ref))))
+    print("max abs difference to the fit's yearly expectation:", check)
+
+    # Contrast diagnostics on non-overlapping windows.
+    Ow, Ew = labels.windows(O, E, a.window)
+    res, pi, N = labels.contrast(Ow, Ew)
+    ll_etas = labels.conditional_loglik(Ow, Ew)
+    ll_unif = labels.conditional_loglik(Ow, np.ones_like(Ew))
+    Eb_w = labels.windows(O, E_bg, a.window)[1]
+    ll_bg = labels.conditional_loglik(Ow, Eb_w)
+    n_ev = int(N.sum())
+    diag = {"window_days": a.window, "n_windows": int(Ow.shape[1]), "events": n_ev,
+            "conditional_loglik_etas": ll_etas,
+            "conditional_loglik_background_only": ll_bg,
+            "conditional_loglik_uniform": ll_unif,
+            "gain_per_event_etas_over_background_only": (ll_etas - ll_bg) / n_ev,
+            "gain_per_event_etas_over_uniform": (ll_etas - ll_unif) / n_ev,
+            "max_abs_diff_yearly": check, "events_outside_cells": outside}
+    print(json.dumps(diag, indent=2))
+
+    tmp = out / "labels.tmp.npz"
+    np.savez_compressed(tmp, cells=np.array([c["cell"] for c in cells]),
+                        days=np.array([str(d.date()) for d in days[:-1]]),
+                        observed=O.astype(np.int16), expected=E.astype(np.float32),
+                        expected_background=E_bg.astype(np.float32))
+    tmp.replace(out / "labels.npz")
+    pd.DataFrame(cells).to_csv(out / "cells.csv", index=False)
+    _write_json(out / "diagnostics.json", {**diag, "per_year": per_year})
+    _provenance(out, {"run": str(run), "fit_settings": s["settings"],
+                      "outputs": ["labels.npz", "cells.csv", "diagnostics.json"]})
+    if O.sum() == 0:
+        print("no events in any cell", file=sys.stderr)
+        return 1
+    return 0
+
+
 def plot_cmd(a):
     import matplotlib
     matplotlib.use("Agg")
@@ -446,6 +514,12 @@ def main(argv=None):
     ar = sub.add_parser("areas")
     ar.add_argument("--run", required=True)
     ar.set_defaults(func=areas_cmd)
+
+    lb = sub.add_parser("labels")
+    lb.add_argument("--run", required=True)
+    lb.add_argument("--out", required=True)
+    lb.add_argument("--window", type=int, default=14, help="window length in days for the diagnostics")
+    lb.set_defaults(func=labels_cmd)
 
     a = p.parse_args(argv)
     return a.func(a)
