@@ -14,6 +14,12 @@ multinomial(N_W, pi_W) under ETAS. Any factor that multiplies the intensity of a
 (a change of magnitude calibration or of detection) cancels from pi_W. A model f scores by the
 conditional log-likelihood sum_c O_cW log softmax_c(log E_cW + f_cW); the contrast residual is
 O_cW - N_W pi_cW.
+
+Mask. Inside large sequences the contrasts mostly describe the shape of the aftershock zone, which
+the isotropic kernel does not follow, and GNSS records the coseismic offsets of the same events.
+Cell-days within MASK_KM of the epicentre of an event of magnitude MASK_MAG or more (target or
+auxiliary area, burn-in included) are masked from that event's day for MASK_DAYS days. Window sums,
+N_W and the shares pi_cW are then taken over the cell-days kept.
 """
 import numpy as np
 
@@ -22,6 +28,7 @@ from etas_forecasting import geo, model, protocol
 GRID_LAT0, GRID_LON0, CELL_DEG = 35.5, 25.5, 0.5     # as gnss_forecasting/protocol.py BOX, CELL_DEG
 CELL_MARGIN_KM = 45.0                                 # more than half a cell diagonal in the box
 TAIL_MASS = 1e-3                                      # kernel mass ignored beyond the reach radius
+MASK_MAG, MASK_KM, MASK_DAYS = 5.0, 50.0, 365.0      # chosen on the 2009-2013 labels (exploratory)
 
 
 def cells_in_box(box=protocol.TARGET_BOX):
@@ -113,6 +120,21 @@ def observed_counts(w, cells, day_edges):
     return O, int((~ok).sum())
 
 
+def mask_after_large(ev, cells, day_edges, mag=MASK_MAG, km=MASK_KM, days=MASK_DAYS):
+    """Boolean (n_cells, n_days), True where the cell-day is kept."""
+    cx, cy = geo.project(np.array([c["lon"] for c in cells]), np.array([c["lat"] for c in cells]))
+    keep = np.ones((len(cells), len(day_edges) - 1), bool)
+    day_start = day_edges[:-1]
+    for i in np.nonzero(ev.m >= mag)[0]:
+        t0 = np.floor(ev.t[i] - day_edges[0]) + day_edges[0]          # start of the event's day
+        hit = (day_start >= t0) & (day_start < t0 + days)
+        if not hit.any():
+            continue
+        near = np.hypot(cx - ev.x[i], cy - ev.y[i]) < km
+        keep[np.ix_(near, hit)] = False
+    return keep
+
+
 def windows(O, E, length):
     """Sums over consecutive non-overlapping windows of `length` days (a partial last window is dropped)."""
     n = O.shape[1] // length
@@ -131,6 +153,8 @@ def contrast(Ow, Ew):
 def conditional_loglik(Ow, Ew, f=None):
     """Multinomial log-likelihood of the cell counts given each window's total (without the
     multinomial coefficient, which does not depend on the model)."""
-    lg = np.log(Ew) + (0.0 if f is None else f)
-    lg = lg - np.log(np.exp(lg - lg.max(0)).sum(0)) - lg.max(0)
-    return float(np.sum(Ow * lg))
+    pos = Ew > 0                                   # masked cell-windows have Ew = 0 and Ow = 0
+    lg = np.where(pos, np.log(np.where(pos, Ew, 1.0)) + (0.0 if f is None else f), -np.inf)
+    top = lg.max(0)
+    lg = lg - np.log(np.exp(lg - top).sum(0)) - top
+    return float(np.sum(np.where(pos, Ow * lg, 0.0)))

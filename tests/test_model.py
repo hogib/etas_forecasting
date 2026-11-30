@@ -208,3 +208,19 @@ def test_cells_tile_the_target_box_and_masses_add_up():
     start, end = region.ray_segments(x, y, 72)
     F = model.kernel_mass(start, end, sig, q)[0]
     assert np.all(np.abs(M.sum(1) - F) < 2 * labels.TAIL_MASS + 1e-3), (M.sum(1), F)
+
+
+def test_mask_after_large_event_starts_on_its_day():
+    from etas_forecasting import catalog, labels
+    cells = labels.cells_in_box()
+    lon, lat = np.array([35.1, 30.0]), np.array([39.1, 38.0])
+    x, y = geo.project(lon, lat)
+    ev = catalog.Events(t=np.array([10.4, 12.0]), x=x, y=y, m=np.array([5.0, 4.9]), lon=lon, lat=lat,
+                        target=np.array([True, True]), event_id=np.array(["a", "b"]),
+                        mag_type=np.array(["Ml", "Ml"]))
+    keep = labels.mask_after_large(ev, cells, np.arange(0.0, 31.0), km=50.0, days=5.0)
+    hit = ~keep
+    assert hit[:, :10].sum() == 0 and hit[:, 15:].sum() == 0
+    k = [c["cell"] for c in cells].index("r07c19")             # 35.0-35.5 E, 39.0-39.5 N
+    assert hit[k, 10:15].all()
+    assert hit.any(1).sum() < 10                                # only cells within 50 km

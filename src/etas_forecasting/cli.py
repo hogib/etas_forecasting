@@ -359,12 +359,18 @@ def labels_cmd(a):
         np.array([e for _, e in per_year.values()]) - np.asarray(ref))))
     print("max abs difference to the fit's yearly expectation:", check)
 
-    # Contrast diagnostics on non-overlapping windows.
+    keep = labels.mask_after_large(w.ev, cells, edges, a.mask_mag, a.mask_km, a.mask_days)
+    print(f"mask: M>={a.mask_mag} within {a.mask_km:g} km for {a.mask_days:g} days; "
+          f"{1 - keep.mean():.3f} of cell-days and {1 - O[keep].sum() / O.sum():.3f} of events masked")
+    full = {"observed": O, "expected": E}
+    O, E, E_bg_k = np.where(keep, O, 0), np.where(keep, E, 0.0), np.where(keep, E_bg, 0.0)
+
+    # Contrast diagnostics on non-overlapping windows, over the kept cell-days.
     Ow, Ew = labels.windows(O, E, a.window)
     res, pi, N = labels.contrast(Ow, Ew)
     ll_etas = labels.conditional_loglik(Ow, Ew)
-    ll_unif = labels.conditional_loglik(Ow, np.ones_like(Ew))
-    Eb_w = labels.windows(O, E_bg, a.window)[1]
+    ll_unif = labels.conditional_loglik(Ow, np.where(Ew > 0, 1.0, 0.0))
+    Eb_w = labels.windows(O, E_bg_k, a.window)[1]
     ll_bg = labels.conditional_loglik(Ow, Eb_w)
     n_ev = int(N.sum())
     diag = {"window_days": a.window, "n_windows": int(Ow.shape[1]), "events": n_ev,
@@ -373,14 +379,18 @@ def labels_cmd(a):
             "conditional_loglik_uniform": ll_unif,
             "gain_per_event_etas_over_background_only": (ll_etas - ll_bg) / n_ev,
             "gain_per_event_etas_over_uniform": (ll_etas - ll_unif) / n_ev,
-            "max_abs_diff_yearly": check, "events_outside_cells": outside}
+            "max_abs_diff_yearly": check, "events_outside_cells": outside,
+            "mask": {"mag": a.mask_mag, "km": a.mask_km, "days": a.mask_days,
+                     "cell_days_masked": float(1 - keep.mean()),
+                     "events_masked": float(1 - O.sum() / full["observed"].sum())}}
     print(json.dumps(diag, indent=2))
 
     tmp = out / "labels.tmp.npz"
     np.savez_compressed(tmp, cells=np.array([c["cell"] for c in cells]),
                         days=np.array([str(d.date()) for d in days[:-1]]),
-                        observed=O.astype(np.int16), expected=E.astype(np.float32),
-                        expected_background=E_bg.astype(np.float32))
+                        observed=full["observed"].astype(np.int16),
+                        expected=full["expected"].astype(np.float32),
+                        expected_background=E_bg.astype(np.float32), keep=keep)
     tmp.replace(out / "labels.npz")
     pd.DataFrame(cells).to_csv(out / "cells.csv", index=False)
     _write_json(out / "diagnostics.json", {**diag, "per_year": per_year})
@@ -519,6 +529,9 @@ def main(argv=None):
     lb.add_argument("--run", required=True)
     lb.add_argument("--out", required=True)
     lb.add_argument("--window", type=int, default=14, help="window length in days for the diagnostics")
+    lb.add_argument("--mask-mag", type=float, default=labels.MASK_MAG)
+    lb.add_argument("--mask-km", type=float, default=labels.MASK_KM)
+    lb.add_argument("--mask-days", type=float, default=labels.MASK_DAYS)
     lb.set_defaults(func=labels_cmd)
 
     a = p.parse_args(argv)
