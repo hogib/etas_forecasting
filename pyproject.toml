@@ -1,0 +1,31 @@
+[project]
+name = "etas-forecasting"
+version = "0.1.0"
+description = "Space-time ETAS for the AFAD catalog, and labels from it for physical data"
+readme = "README.md"
+authors = [
+    { name = "Oguzb", email = "hoguzbolat@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "matplotlib>=3.11.2",
+    "numpy>=2.0",
+    "pandas>=2.2",
+    "scipy>=1.14",
+]
+
+[project.scripts]
+etas-forecasting = "etas_forecasting.cli:main"
+
+[build-system]
+requires = ["uv_build>=0.13.10,<0.14.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"

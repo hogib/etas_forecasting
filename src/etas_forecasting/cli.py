@@ -1,0 +1,343 @@
+"""etas-forecasting {check-catalog, fit, score, plot}.
+
+    etas-forecasting check-catalog --catalog data/catalog/X.csv --out runs/catalog_check
+    etas-forecasting fit --catalog X.csv --mag-min 3.5 --fit-start 2009-01-01 \
+        --fit-end 2014-01-01 --burn-start 2007-01-01 --out runs/m35
+    etas-forecasting score --run runs/m35_2012 --end 2014-01-01
+    etas-forecasting plot --run runs/m35 --out lab_report/figures
+
+Every command refuses windows that reach past 2014-01-01 (validation and test).
+Outputs go to a temporary name first; provenance.json is written last.
+"""
+import argparse
+import datetime as dt
+import json
+import platform
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import scipy
+
+from etas_forecasting import catalog, geo, model, protocol
+
+
+def _git_commit():
+    try:
+        root = Path(__file__).resolve().parents[2]
+        c = subprocess.run(["git", "-C", str(root), "rev-parse", "--short", "HEAD"],
+                           capture_output=True, text=True, timeout=10).stdout.strip()
+        dirty = subprocess.run(["git", "-C", str(root), "status", "--porcelain"],
+                               capture_output=True, text=True, timeout=10).stdout.strip()
+        return (c or "none") + ("+dirty" if dirty else "")
+    except Exception:
+        return "unknown"
+
+
+def _write_json(path, obj):
+    tmp = Path(str(path) + ".tmp")
+    tmp.write_text(json.dumps(obj, indent=2, default=lambda o: o.tolist()
+                              if isinstance(o, np.ndarray) else float(o)))
+    tmp.replace(path)
+
+
+def _provenance(out_dir, extra):
+    _write_json(out_dir / "provenance.json", {
+        "argv": sys.argv, "commit": _git_commit(),
+        "versions": {"python": platform.python_version(), "numpy": np.__version__,
+                     "scipy": scipy.__version__, "pandas": pd.__version__},
+        "written_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"), **extra})
+
+
+def _logger(path):
+    f = open(path, "a", buffering=1)
+
+    def log(s):
+        line = f"{dt.datetime.now():%H:%M:%S} {s}"
+        print(line, flush=True)
+        f.write(line + "\n")
+    return log
+
+
+def _fresh_dir(path):
+    path = Path(path)
+    if (path / "provenance.json").exists():
+        sys.exit(f"{path} holds a finished run; choose another --out")
+    path.mkdir(parents=True, exist_ok=True)
+    return path
+
+
+def check_catalog(a):
+    out = _fresh_dir(a.out)
+    rows = []
+    for name, box in (("target", protocol.TARGET_BOX), ("aux", protocol.AUX_BOX)):
+        t, bad = catalog.completeness_table(a.catalog, box, a.start, a.end)
+        t.insert(0, "box", name)
+        rows.append(t)
+    table = pd.concat(rows, ignore_index=True)
+    if table.empty:
+        print("no events", file=sys.stderr)
+        return 1
+    table.to_csv(out / "completeness.csv.tmp", index=False)
+    (out / "completeness.csv.tmp").replace(out / "completeness.csv")
+    print(table[table.box == "target"].to_string(index=False))
+    _provenance(out, {"catalog": a.catalog, "catalog_sha256": catalog.sha256(a.catalog),
+                      "unparseable_dates": bad, "start": a.start, "end": a.end})
+    return 0
+
+
+def _build(a, end):
+    region = geo.Region.box(protocol.TARGET_BOX)
+    ev = catalog.load(a.catalog, a.mag_min, a.burn_start, end, region)
+    return region, ev
+
+
+def fit_cmd(a):
+    out = _fresh_dir(a.out)
+    log = _logger(out / "fit.log")
+    t_start, t_end = np.datetime64(a.fit_start), np.datetime64(a.fit_end)
+    region, ev = _build(a, t_end)
+    t1, t2 = float(protocol.to_days(t_start)), float(protocol.to_days(t_end))
+    w = model.Window(ev, a.mag_min, t1, t2, region, a.n_theta)
+    log(f"{len(ev)} events M>={a.mag_min} from {a.burn_start}; {w.n_t} targets in "
+        f"[{a.fit_start}, {a.fit_end}); {len(w.pi)} pairs; target area {region.area:.0f} km^2")
+    if w.n_t < 50:
+        log("fewer than 50 target events; nothing fitted")
+        return 1
+    bg = model.Background(w.x_t, w.y_t, t2 - t1, region, n_p=a.n_p, eps=a.eps,
+                          n_theta=a.n_theta)
+    t0 = time.time()
+    res = model.fit(w, bg, outer_max=a.outer_max, log=log)
+    log(f"fit done in {time.time() - t0:.0f} s, converged={res['converged']}, "
+        f"nll {res['nll']:.3f}")
+
+    # Diagnostics on the fit window.
+    u_t = bg.density(w.x_t, w.y_t)
+    bpart, tpart = model.intensity_parts(res["theta"], w, u_t)
+    Lam = model.transformed_times(res["theta"], w, bg.expected(1.0))
+    gaps = np.diff(np.r_[0.0, Lam])
+    from scipy.stats import kstest
+    ks = kstest(gaps, "expon")
+    m_t = ev.m[w.tgt]
+    b = np.log10(np.e) / (m_t.mean() - (a.mag_min - 0.05))
+    # Poisson reference: the same smoothing with all events as background.
+    mu0 = w.n_t / bg.expected(t2 - t1, phi=np.ones(w.n_t))
+    ll_pois = float(np.sum(np.log(mu0 * bg.density(w.x_t, w.y_t, phi=np.ones(w.n_t)))) - w.n_t)
+
+    ev_t = ev.subset(w.tgt)
+    table = pd.DataFrame({
+        "event_id": ev_t.event_id, "time": protocol.from_days(ev_t.t).astype(str),
+        "lon": ev_t.lon, "lat": ev_t.lat, "mag": ev_t.m, "mag_type": ev_t.mag_type,
+        "phi": bg.phi, "bandwidth_km": bg.bw, "lambda_background": bpart,
+        "lambda_triggered": tpart, "transformed_time": Lam})
+    table.to_csv(out / "events.csv.tmp", index=False)
+    (out / "events.csv.tmp").replace(out / "events.csv")
+
+    lon_g = np.arange(protocol.TARGET_BOX[0], protocol.TARGET_BOX[1] + 1e-9, 0.05)
+    lat_g = np.arange(protocol.TARGET_BOX[2], protocol.TARGET_BOX[3] + 1e-9, 0.05)
+    LO, LA = np.meshgrid(lon_g, lat_g)
+    gx, gy = geo.project(LO.ravel(), LA.ravel())
+    u_grid = (res["params"]["mu"] * bg.density(gx, gy)).reshape(LO.shape)
+    np.savez_compressed(out / "background.tmp.npz", lon=lon_g, lat=lat_g, rate=u_grid)
+    (out / "background.tmp.npz").replace(out / "background.npz")
+
+    summary = {
+        "settings": {k: v for k, v in vars(a).items() if k != "func"},
+        "n_events_loaded": len(ev), "n_targets": w.n_t, "target_area_km2": region.area,
+        "params": res["params"], "nll": res["nll"], "converged": res["converged"],
+        "rounds": res["rounds"], "history": res["history"],
+        "b_value_aki": b, "branching_ratio": model.branching_ratio(res["params"], b),
+        "background_events": float(bg.phi.sum()), "background_share": float(bg.phi.mean()),
+        "loglik_etas": -res["nll"], "loglik_poisson_smoothed": ll_pois,
+        "info_gain_per_event_in_sample": (-res["nll"] - ll_pois) / w.n_t,
+        "transformed_time_total": float(Lam[-1]), "ks_interevent_exp": {
+            "statistic": float(ks.statistic), "pvalue": float(ks.pvalue)},
+    }
+    _write_json(out / "fit.json", summary)
+    _provenance(out, {"catalog": a.catalog, "catalog_sha256": catalog.sha256(a.catalog),
+                      "outputs": ["fit.json", "events.csv", "background.npz", "fit.log"]})
+    log(f"wrote {out}")
+    return 0
+
+
+def _rebuild_fit(run_dir):
+    s = json.loads((run_dir / "fit.json").read_text())
+    st = argparse.Namespace(**s["settings"])
+    region = geo.Region.box(protocol.TARGET_BOX)
+    ev = catalog.load(st.catalog, st.mag_min, st.burn_start, np.datetime64(st.fit_end), region)
+    t1 = float(protocol.to_days(np.datetime64(st.fit_start)))
+    t2 = float(protocol.to_days(np.datetime64(st.fit_end)))
+    w = model.Window(ev, st.mag_min, t1, t2, region, st.n_theta)
+    bg = model.Background(w.x_t, w.y_t, t2 - t1, region, n_p=st.n_p, eps=st.eps,
+                          n_theta=st.n_theta)
+    bg.phi = pd.read_csv(run_dir / "events.csv")["phi"].to_numpy()
+    assert len(bg.phi) == w.n_t
+    return s, st, region, w, bg
+
+
+def score_cmd(a):
+    """Scores a fitted model on the window from its fit end to --end (training years only)."""
+    run = Path(a.run)
+    s, st, region, wf, bg = _rebuild_fit(run)
+    end = np.datetime64(a.end)
+    ev = catalog.load(st.catalog, st.mag_min, st.burn_start, end, region)
+    t1 = float(protocol.to_days(np.datetime64(st.fit_end)))
+    t2 = float(protocol.to_days(end))
+    w = model.Window(ev, st.mag_min, t1, t2, region, st.n_theta)
+    if w.n_t == 0:
+        print("no events in the scoring window", file=sys.stderr)
+        return 1
+    theta = model.to_theta(s["params"])
+    u_t = bg.density(w.x_t, w.y_t)
+    f, _ = model.nll(theta, w, u_t, bg.expected(t2 - t1))
+    ones = np.ones(wf.n_t)
+    mu0 = wf.n_t / bg.expected(wf.t2 - wf.t1, phi=ones)
+    ll_p = float(np.sum(np.log(mu0 * bg.density(w.x_t, w.y_t, phi=ones)))
+                 - mu0 * bg.expected(t2 - t1, phi=ones))
+    bpart, tpart = model.intensity_parts(theta, w, u_t)
+    Lam = model.transformed_times(theta, w, bg.expected(1.0))
+    # Monthly comparison of expected and observed counts.
+    months = pd.date_range(str(st.fit_end), str(a.end), freq="MS")
+    tm = protocol.to_days(months.to_numpy("datetime64[s]"))
+    ti = ev.t[w.tgt]
+    lam_at = np.interp(tm, np.r_[t1, ti], np.r_[0.0, Lam])
+    exp_m = np.diff(lam_at)
+    obs_m = np.histogram(ti, bins=tm)[0]
+    out = {
+        "run": str(run), "window": [str(st.fit_end), str(a.end)], "n_events": w.n_t,
+        "loglik_etas": -float(f), "loglik_poisson_smoothed": ll_p,
+        "info_gain_per_event": (-float(f) - ll_p) / w.n_t,
+        "expected_etas": float(np.sum(np.log(bpart + tpart)) + f),
+        "expected_poisson": float(mu0 * bg.expected(t2 - t1, phi=ones)),
+        "share_background_mean": float(np.mean(bpart / (bpart + tpart))),
+        "monthly": {"month_start": [str(m.date()) for m in months[:-1]],
+                    "expected_etas": exp_m.tolist(), "observed": obs_m.tolist()},
+    }
+    name = f"score_{a.end}.json"
+    _write_json(run / name, out)
+    print(json.dumps({k: v for k, v in out.items() if k != "monthly"}, indent=2))
+    return 0
+
+
+def plot_cmd(a):
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.colors import LogNorm
+
+    run = Path(a.run)
+    out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
+    s = json.loads((run / "fit.json").read_text())
+    evs = pd.read_csv(run / "events.csv", parse_dates=["time"])
+    bgz = np.load(run / "background.npz")
+    tag = a.tag or run.name
+
+    coast = []
+    cpath = Path(a.basemap) / "ne_10m_coastline.geojson"
+    if cpath.exists():
+        for f in json.loads(cpath.read_text())["features"]:
+            g = f["geometry"]
+            for ln in (g["coordinates"] if g["type"] == "MultiLineString" else [g["coordinates"]]):
+                ln = np.asarray(ln)
+                if ln[:, 0].max() > 24 and ln[:, 0].min() < 47 and ln[:, 1].max() > 34 \
+                        and ln[:, 1].min() < 44:
+                    coast.append(ln)
+
+    # Background rate map, events per year per 100 km^2.
+    fig, ax = plt.subplots(figsize=(8.0, 3.6), layout="constrained")
+    rate = bgz["rate"] * 365.25 * 100
+    im = ax.pcolormesh(bgz["lon"], bgz["lat"], rate, cmap="Blues",
+                       norm=LogNorm(vmin=max(rate.max() * 1e-3, 1e-4), vmax=rate.max()),
+                       shading="nearest", rasterized=True)
+    for ln in coast:
+        ax.plot(ln[:, 0], ln[:, 1], color="0.35", lw=0.5)
+    ax.set_xlim(protocol.TARGET_BOX[0], protocol.TARGET_BOX[1])
+    ax.set_ylim(protocol.TARGET_BOX[2], protocol.TARGET_BOX[3])
+    ax.set_aspect(1 / np.cos(np.radians(39)))
+    ax.set_xlabel("Longitude (°E)")
+    ax.set_ylabel("Latitude (°N)")
+    cb = fig.colorbar(im, ax=ax, fraction=0.03, pad=0.01)
+    cb.set_label(f"Background M≥{s['settings']['mag_min']}\nper year per 100 km²")
+    fig.savefig(out / f"background_{tag}.pdf")
+    plt.close(fig)
+
+    # Cumulative counts: all events, expected background share, and the model's expectation.
+    fig, ax = plt.subplots(figsize=(7.0, 3.2), layout="constrained")
+    t = evs["time"]
+    ax.plot(t, np.arange(1, len(t) + 1), color="#0f4a96", lw=1.6, label="All events")
+    ax.plot(t, np.cumsum(evs["phi"]), color="#519ced", lw=1.6, label="Background (sum of φ)")
+    ax.plot(t, evs["transformed_time"], color="0.45", lw=1.0, ls="--",
+            label="Expected by the fitted model")
+    ax.set_ylabel("Cumulative events")
+    ax.grid(axis="y", color="0.9", lw=0.6)
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    ax.legend(frameon=False, loc="upper left")
+    fig.savefig(out / f"cumulative_{tag}.pdf")
+    plt.close(fig)
+
+    # Transformed-time residual: observed index minus transformed time.
+    fig, ax = plt.subplots(figsize=(7.0, 2.6), layout="constrained")
+    n = np.arange(1, len(t) + 1)
+    lam = evs["transformed_time"].to_numpy()
+    ax.plot(lam, n - lam, color="#0f4a96", lw=1.2)
+    band = 1.96 * np.sqrt(np.maximum(lam, 1))
+    ax.fill_between(lam, -band, band, color="0.9", lw=0)
+    ax.axhline(0, color="0.5", lw=0.6)
+    ax.set_xlabel("Transformed time (expected events)")
+    ax.set_ylabel("Observed − expected")
+    for sp in ("top", "right"):
+        ax.spines[sp].set_visible(False)
+    fig.savefig(out / f"residual_{tag}.pdf")
+    plt.close(fig)
+    print(f"wrote figures for {tag} to {out}")
+    return 0
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(prog="etas-forecasting", description=__doc__,
+                                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(required=True)
+
+    c = sub.add_parser("check-catalog")
+    c.add_argument("--catalog", required=True)
+    c.add_argument("--start", default="2005-01-01")
+    c.add_argument("--end", default=str(protocol.VAL_START))
+    c.add_argument("--out", required=True)
+    c.set_defaults(func=check_catalog)
+
+    f = sub.add_parser("fit")
+    f.add_argument("--catalog", required=True)
+    f.add_argument("--mag-min", type=float, default=3.5)
+    f.add_argument("--fit-start", default=str(protocol.TRAIN_START))
+    f.add_argument("--fit-end", default=str(protocol.VAL_START))
+    f.add_argument("--burn-start", default="2007-01-01")
+    f.add_argument("--n-p", type=int, default=15)
+    f.add_argument("--eps", type=float, default=5.0)
+    f.add_argument("--n-theta", type=int, default=72)
+    f.add_argument("--outer-max", type=int, default=25)
+    f.add_argument("--out", required=True)
+    f.set_defaults(func=fit_cmd)
+
+    s = sub.add_parser("score")
+    s.add_argument("--run", required=True)
+    s.add_argument("--end", required=True)
+    s.set_defaults(func=score_cmd)
+
+    pl = sub.add_parser("plot")
+    pl.add_argument("--run", required=True)
+    pl.add_argument("--out", required=True)
+    pl.add_argument("--tag")
+    pl.add_argument("--basemap", default="data/basemap")
+    pl.set_defaults(func=plot_cmd)
+
+    a = p.parse_args(argv)
+    return a.func(a)
+
+
+if __name__ == "__main__":
+    sys.exit(main())
