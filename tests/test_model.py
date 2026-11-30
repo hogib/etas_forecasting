@@ -92,3 +92,45 @@ def test_heldout_guard():
     with pytest.raises(ValueError):
         protocol.check_end(np.datetime64("2014-06-01"))
     protocol.check_end(np.datetime64("2014-01-01"))
+
+
+def test_tapered_kernel_is_normalized_and_matches_omori_for_long_taper():
+    P = dict(c=0.02, p=1.2, tau=3000.0)
+    tab = model._taper_table(P["c"], P["p"], P["tau"])
+    lags = np.r_[0.0, np.logspace(-3, 4.9, 4000)]
+    g = np.exp(model.log_g(P, lags, tab))
+    integral = np.sum(0.5 * (g[1:] + g[:-1]) * np.diff(lags))
+    assert abs(integral + (1 - model.time_cdf(P, lags[-1:], tab)[0]) - 1) < 2e-3
+    # Below the taper the shape is pure Omori; only the normalization differs,
+    # because pure Omori with p = 1.2 keeps mass beyond the taper.
+    pure = dict(c=0.02, p=1.2)
+    ref_t, ref_p = model.time_cdf(P, 30.0, tab), model.time_cdf(pure, 30.0)
+    for lag in (0.1, 1.0, 10.0):
+        assert abs(model.time_cdf(P, lag, tab) / ref_t - model.time_cdf(pure, lag) / ref_p) < 0.01
+
+
+def test_tapered_gradient_matches_finite_differences(synthetic):
+    ev, reg = synthetic
+    ev = ev.subset(ev.t < 400)
+    w = model.Window(ev, 3.5, 100.0, 400.0, reg, n_theta=36)
+    bg = model.Background(w.x_t, w.y_t, 300.0, reg, n_theta=36)
+    u_t = bg.kernel_matrix(w.x_t, w.y_t) @ bg.phi / bg.T
+    bgc = bg.expected(300.0)
+    th = model.to_theta(dict(mu=0.6, A=0.4, alpha=1.2, c=0.02, p=0.9, D=30, q=1.5,
+                             gamma=0.6, tau=200.0))
+    _, g0 = model.nll_tapered(th, w, u_t, bgc)
+    for i in range(len(th)):
+        e = np.zeros_like(th)
+        e[i] = 1e-5
+        fd = (model.nll_tapered(th + e, w, u_t, bgc)[0]
+              - model.nll_tapered(th - e, w, u_t, bgc)[0]) / 2e-5
+        assert abs(fd - g0[i]) < 1e-3 * max(1, abs(fd)), (i, fd, g0[i])
+
+
+def test_tapered_fit_runs_on_synthetic(synthetic):
+    ev, reg = synthetic
+    w = model.Window(ev, 3.5, 300.0, 1500.0, reg, n_theta=36)
+    bg = model.Background(w.x_t, w.y_t, 1200.0, reg, n_theta=36)
+    res = model.fit(w, bg, init=model.INIT_TAPERED, log=lambda s: None, outer_max=15)
+    assert res["converged"] and "tau" in res["params"]
+    assert abs(res["params"]["alpha"] - TRUE["alpha"]) < 0.25

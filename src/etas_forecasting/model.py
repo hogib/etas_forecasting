@@ -39,14 +39,60 @@ BOUNDS = [(np.log(1e-4), np.log(20)),    # mu
           (np.log(1e-3), np.log(5))]     # gamma
 
 
+# Tapered Omori: g(t) proportional to (1 + t/c)^(-p) exp(-t/tau). With the taper p
+# may be below one, so p itself is optimized on a log scale, and tau is a ninth
+# parameter.
+INIT_TAPERED = dict(INIT, p=1.0, tau=365.0)
+BOUNDS_TAPERED = BOUNDS[:4] + [(np.log(0.05), np.log(2.5))] + BOUNDS[5:] + [
+    (np.log(1.0), np.log(3650.0))]                      # tau, days
+TAPER_GRID_DAYS = 1e5
+
+
+def is_tapered(theta_or_par):
+    return ("tau" in theta_or_par) if isinstance(theta_or_par, dict) else len(theta_or_par) == 9
+
+
 def to_theta(par):
+    if is_tapered(par):
+        return np.log([par["mu"], par["A"], par["alpha"], par["c"], par["p"],
+                       par["D"], par["q"] - 1, par["gamma"], par["tau"]])
     return np.log([par["mu"], par["A"], par["alpha"], par["c"], par["p"] - 1,
                    par["D"], par["q"] - 1, par["gamma"]])
 
 
 def from_theta(theta):
     e = np.exp(np.asarray(theta, float))
+    if len(e) == 9:
+        return dict(mu=e[0], A=e[1], alpha=e[2], c=e[3], p=e[4], D=e[5], q=1 + e[6],
+                    gamma=e[7], tau=e[8])
     return dict(mu=e[0], A=e[1], alpha=e[2], c=e[3], p=1 + e[4], D=e[5], q=1 + e[6], gamma=e[7])
+
+
+def _taper_table(c, p, tau, n=2000):
+    """Cumulative integral of (1 + t/c)^(-p) exp(-t/tau) on a grid in log(t + c)."""
+    u = np.linspace(np.log(c), np.log(c + TAPER_GRID_DAYS), n)
+    t = np.exp(u) - c
+    f = (1 + t / c) ** (-p) * np.exp(-t / tau) * (t + c)
+    cum = np.concatenate([[0.0], np.cumsum(0.5 * (f[1:] + f[:-1]) * np.diff(u))])
+    return u, cum
+
+
+def log_g(P, tau_lag, table=None):
+    """log of the normalized time kernel at lags tau_lag (days)."""
+    c, p = P["c"], P["p"]
+    if "tau" in P:
+        table = table or _taper_table(c, p, P["tau"])
+        return -p * np.log1p(tau_lag / c) - tau_lag / P["tau"] - np.log(table[1][-1])
+    return np.log(p - 1) - np.log(c) - p * np.log1p(tau_lag / c)
+
+
+def time_cdf(P, tau_lag, table=None):
+    """Share of the time kernel's mass at lags below tau_lag."""
+    c, p = P["c"], P["p"]
+    if "tau" in P:
+        u, cum = table or _taper_table(c, p, P["tau"])
+        return np.interp(np.log(np.asarray(tau_lag) + c), u, cum) / cum[-1]
+    return 1 - (1 + np.asarray(tau_lag) / c) ** (1 - p)
 
 
 class Window:
@@ -155,13 +201,58 @@ def nll(theta, w, u_t, bg_count):
     return -(ll - integral), -(g - gi)
 
 
+def nll_tapered(theta, w, u_t, bg_count, step=1e-5):
+    """Negative log-likelihood and gradient for the tapered time kernel.
+
+    The gradient is analytic for the six parameters outside the time kernel and
+    a central difference for c, p and tau, recomputing only the time terms.
+    """
+    P = from_theta(theta)
+    mu, A, al, D, q, ga = (P[k] for k in ("mu", "A", "alpha", "D", "q", "gamma"))
+    mj = w.m[w.pj]
+    lsig = np.log(D) + ga * mj
+    z = w.r2 * np.exp(-lsig)
+    lz = np.log1p(z)
+    lkf = np.log(A) + al * mj + np.log(q - 1) - np.log(np.pi) - lsig - q * lz
+    m = w.m
+    k = A * np.exp(al * m)
+    F, F_ls, F_q = kernel_mass(w.start, w.end, D * np.exp(ga * m), q)
+
+    def value(Pt):
+        tab = _taper_table(Pt["c"], Pt["p"], Pt["tau"])
+        h = np.exp(lkf + log_g(Pt, w.tau, tab))
+        lam = mu * u_t + np.bincount(w.pi, h, minlength=w.n_t)
+        dg = time_cdf(Pt, w.tau_e, tab) - time_cdf(Pt, w.tau_s, tab)
+        return h, lam, dg, -(np.log(lam).sum() - mu * bg_count - np.sum(k * dg * F))
+
+    h, lam, dg, f = value(P)
+    wt = h / lam[w.pi]
+    sdf = -1 + q * z / (1 + z)
+    each = k * dg * F
+    grad = np.zeros(9)
+    grad[0] = -(np.sum(mu * u_t / lam) - mu * bg_count)
+    grad[1] = -(wt.sum() - each.sum())
+    grad[2] = -(np.sum(wt * al * mj) - np.sum(each * al * m))
+    grad[5] = -(np.sum(wt * sdf) - np.sum(k * dg * F_ls))
+    grad[6] = -(np.sum(wt * (1 - (q - 1) * lz)) - np.sum(k * dg * F_q))
+    grad[7] = -(np.sum(wt * ga * mj * sdf) - np.sum(k * dg * F_ls * ga * m))
+    for i in (3, 4, 8):
+        e = np.zeros(9)
+        e[i] = step
+        grad[i] = (value(from_theta(theta + e))[3] - value(from_theta(theta - e))[3]) / (2 * step)
+    return f, grad
+
+
+def objective(theta, w, u_t, bg_count):
+    return (nll_tapered if len(theta) == 9 else nll)(theta, w, u_t, bg_count)
+
+
 def intensity_parts(theta, w, u_t):
     """(background part mu u, triggered part) of lambda at each target event."""
     P = from_theta(theta)
     mj = w.m[w.pj]
     sig = P["D"] * np.exp(P["gamma"] * mj)
-    h = (P["A"] * np.exp(P["alpha"] * mj)
-         * (P["p"] - 1) / P["c"] * (1 + w.tau / P["c"]) ** (-P["p"])
+    h = (P["A"] * np.exp(P["alpha"] * mj) * np.exp(log_g(P, w.tau))
          * (P["q"] - 1) / (np.pi * sig) * (1 + w.r2 / sig) ** (-P["q"]))
     return P["mu"] * u_t, np.bincount(w.pi, h, minlength=w.n_t)
 
@@ -207,7 +298,8 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print):
     Args:
         w: Window of the fit.
         bg: Background built on exactly w's target events, in the same order.
-        init: Starting parameters (dict), default INIT.
+        init: Starting parameters (dict), default INIT. A dict with `tau` fits
+            the tapered time kernel.
         outer_max: Most smoothing-and-fit rounds.
         tol: Stop when no phi_i moves by more than this.
         maxiter: Most optimizer iterations per round.
@@ -217,15 +309,18 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print):
         dict with theta, params, nll, rounds, converged, and per-round history.
     """
     theta = to_theta(init or INIT)
+    tapered = is_tapered(theta)
+    bounds = BOUNDS_TAPERED if tapered else BOUNDS
+    names = NAMES + (("tau",) if tapered else ())
     Z = bg.kernel_matrix(w.x_t, w.y_t)
-    history, converged = [], False
+    history, converged, rnd = [], False, 0
     for rnd in range(1, outer_max + 1):
         u_t = Z @ bg.phi / bg.T
         bgc = bg.expected(w.t2 - w.t1)
         state = {"it": 0, "f": np.nan, "t0": time.time()}
 
         def fun(th):
-            f, gr = nll(th, w, u_t, bgc)
+            f, gr = objective(th, w, u_t, bgc)
             state["f"] = f
             return f, gr
 
@@ -234,17 +329,17 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print):
             dt = (time.time() - state["t0"]) / state["it"]
             P = from_theta(th)
             log(f"  round {rnd} iter {state['it']:3d}  nll {state['f']:.4f}  "
-                + " ".join(f"{k}={P[k]:.4g}" for k in NAMES)
+                + " ".join(f"{k}={P[k]:.4g}" for k in names)
                 + f"  {dt:.2f} s/iter  ETA <= {dt * (maxiter - state['it']):.0f} s")
 
-        res = minimize(fun, theta, jac=True, method="L-BFGS-B", bounds=BOUNDS, callback=cb,
+        res = minimize(fun, theta, jac=True, method="L-BFGS-B", bounds=bounds, callback=cb,
                        options={"maxiter": maxiter, "ftol": 1e-12, "gtol": 1e-6})
         theta = res.x
         bpart, tpart = intensity_parts(theta, w, u_t)
         phi_new = bpart / (bpart + tpart)
         change = float(np.max(np.abs(phi_new - bg.phi)))
         bg.phi = phi_new
-        at_bound = [NAMES[i] for i, (lo, hi) in enumerate(BOUNDS)
+        at_bound = [names[i] for i, (lo, hi) in enumerate(bounds)
                     if min(theta[i] - lo, hi - theta[i]) < 1e-6]
         history.append({"round": rnd, "nll": float(res.fun), "iters": int(res.nit),
                         "opt_ok": bool(res.success), "opt_msg": str(res.message),
@@ -258,7 +353,7 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print):
             break
     # Final likelihood with the settled phi.
     u_t = Z @ bg.phi / bg.T
-    f, _ = nll(theta, w, u_t, bg.expected(w.t2 - w.t1))
+    f, _ = objective(theta, w, u_t, bg.expected(w.t2 - w.t1))
     return {"theta": theta, "params": from_theta(theta), "nll": float(f), "rounds": rnd,
             "converged": converged, "history": history}
 
@@ -282,11 +377,12 @@ def transformed_times(theta, w, u_t_integral_rate):
     F, _, _ = kernel_mass(w.start, w.end, P["D"] * np.exp(P["gamma"] * m), P["q"])
     ti = w.ev.t[w.tgt]
     out = P["mu"] * u_t_integral_rate * (ti - w.t1)
-    vs, _, _ = _omori_tail(w.tau_s, P["c"], P["p"])
+    tab = _taper_table(P["c"], P["p"], P["tau"]) if "tau" in P else None
+    cs = time_cdf(P, w.tau_s, tab)
     for s in range(0, len(ti), 500):
         tau = np.maximum(ti[s:s + 500, None] - w.ev.t[None, :], 0.0)
-        v, _, _ = _omori_tail(tau, P["c"], P["p"])
-        out[s:s + 500] += np.sum(k * F * np.maximum(vs - v, 0.0), axis=1)
+        cv = time_cdf(P, tau, tab)
+        out[s:s + 500] += np.sum(k * F * np.maximum(cv - cs, 0.0), axis=1)
     return out
 
 

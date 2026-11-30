@@ -1,10 +1,11 @@
-"""etas-forecasting {check-catalog, fit, score, plot}.
+"""etas-forecasting {check-catalog, fit, score, plot, areas}.
 
     etas-forecasting check-catalog --catalog data/catalog/X.csv --out runs/catalog_check
     etas-forecasting fit --catalog X.csv --mag-min 3.5 --fit-start 2009-01-01 \
         --fit-end 2014-01-01 --burn-start 2007-01-01 --out runs/m35
     etas-forecasting score --run runs/m35_2012 --end 2014-01-01
     etas-forecasting plot --run runs/m35 --out lab_report/figures
+    etas-forecasting areas --run runs/m35
 
 Every command refuses windows that reach past 2014-01-01 (validation and test).
 Outputs go to a temporary name first; provenance.json is written last.
@@ -110,7 +111,8 @@ def fit_cmd(a):
     bg = model.Background(w.x_t, w.y_t, t2 - t1, region, n_p=a.n_p, eps=a.eps,
                           n_theta=a.n_theta)
     t0 = time.time()
-    res = model.fit(w, bg, outer_max=a.outer_max, log=log)
+    res = model.fit(w, bg, init=model.INIT_TAPERED if a.taper else model.INIT,
+                    outer_max=a.outer_max, log=log)
     log(f"fit done in {time.time() - t0:.0f} s, converged={res['converged']}, "
         f"nll {res['nll']:.3f}")
 
@@ -126,6 +128,19 @@ def fit_cmd(a):
     # Poisson reference: the same smoothing with all events as background.
     mu0 = w.n_t / bg.expected(t2 - t1, phi=np.ones(w.n_t))
     ll_pois = float(np.sum(np.log(mu0 * bg.density(w.x_t, w.y_t, phi=np.ones(w.n_t)))) - w.n_t)
+
+    # Observed and expected counts per calendar year of the fit window.
+    years = pd.date_range(a.fit_start, a.fit_end, freq="YS")
+    ty = protocol.to_days(years.to_numpy("datetime64[s]"))
+    ti = ev.t[w.tgt]
+    total = float(np.sum(np.log(bpart + tpart)) + res["nll"])  # the likelihood's integral
+    lam_y = np.interp(ty, np.r_[t1, ti, t2], np.r_[0.0, Lam, total])
+    yearly = {"year_start": [str(y.date()) for y in years[:-1]],
+              "observed": np.histogram(ti, bins=ty)[0].tolist(),
+              "expected": np.diff(lam_y).tolist()}
+    log("per year observed / expected: " + ", ".join(
+        f"{y[:4]} {o}/{e:.0f}" for y, o, e in zip(yearly["year_start"], yearly["observed"],
+                                                   yearly["expected"])))
 
     ev_t = ev.subset(w.tgt)
     table = pd.DataFrame({
@@ -153,6 +168,7 @@ def fit_cmd(a):
         "background_events": float(bg.phi.sum()), "background_share": float(bg.phi.mean()),
         "loglik_etas": -res["nll"], "loglik_poisson_smoothed": ll_pois,
         "info_gain_per_event_in_sample": (-res["nll"] - ll_pois) / w.n_t,
+        "yearly": yearly,
         "transformed_time_total": float(Lam[-1]), "ks_interevent_exp": {
             "statistic": float(ks.statistic), "pvalue": float(ks.pvalue)},
     }
@@ -192,7 +208,7 @@ def score_cmd(a):
         return 1
     theta = model.to_theta(s["params"])
     u_t = bg.density(w.x_t, w.y_t)
-    f, _ = model.nll(theta, w, u_t, bg.expected(t2 - t1))
+    f, _ = model.objective(theta, w, u_t, bg.expected(t2 - t1))
     ones = np.ones(wf.n_t)
     mu0 = wf.n_t / bg.expected(wf.t2 - wf.t1, phi=ones)
     ll_p = float(np.sum(np.log(mu0 * bg.density(w.x_t, w.y_t, phi=ones)))
@@ -219,6 +235,70 @@ def score_cmd(a):
     name = f"score_{a.end}.json"
     _write_json(run / name, out)
     print(json.dumps({k: v for k, v in out.items() if k != "monthly"}, indent=2))
+    return 0
+
+# Sub-boxes of the target box for the per-area check: four longitude bands, split at 39N.
+AREA_LON = (26.0, 31.0, 36.0, 40.0, 45.0)
+AREA_LAT = (36.0, 39.0, 42.0)
+
+
+def areas_cmd(a):
+    """Observed and expected counts per sub-box and calendar year of a fit window.
+
+    A year that is low by the same factor in every sub-box points to the catalog
+    or network; a year low only in some sub-boxes points to a real rate change.
+    """
+    run = Path(a.run)
+    s, st, region, w, bg = _rebuild_fit(run)
+    P = s["params"]
+    years = pd.date_range(st.fit_start, st.fit_end, freq="YS")
+    ty = protocol.to_days(years.to_numpy("datetime64[s]"))
+    ev = w.ev
+    k = P["A"] * np.exp(P["alpha"] * w.m)                       # productivity per trigger
+    sig = P["D"] * np.exp(P["gamma"] * w.m)
+    table = model._taper_table(P["c"], P["p"], P["tau"]) if "tau" in P else None
+    xt, yt = w.x_t, w.y_t
+    ti = ev.t[w.tgt]
+    mt = ev.mag_type[w.tgt]
+    rows = []
+    for i, (lo0, lo1) in enumerate(zip(AREA_LON[:-1], AREA_LON[1:])):
+        for j, (la0, la1) in enumerate(zip(AREA_LAT[:-1], AREA_LAT[1:])):
+            sub = geo.Region.box((lo0, lo1, la0, la1))
+            st_t, en_t = sub.ray_segments(ev.x, ev.y, st.n_theta)
+            mass_trig = model.kernel_mass(st_t, en_t, sig, P["q"])[0]
+            st_b, en_b = sub.ray_segments(bg.x, bg.y, st.n_theta)
+            mass_bg = geo.gaussian_mass(st_b, en_b, bg.bw)
+            inside = sub.contains(xt, yt)
+            for y0, y1, ylab in zip(ty[:-1], ty[1:], years[:-1]):
+                lag1 = np.clip(y1 - ev.t, 0, None)
+                lag0 = np.clip(y0 - ev.t, 0, None)
+                cdf = (model.time_cdf(P, lag1, table) - model.time_cdf(P, lag0, table))
+                cdf = np.where(ev.t < y1, cdf, 0.0)
+                e_trig = float(np.sum(k * cdf * mass_trig))
+                e_bg = float(P["mu"] * (y1 - y0) / bg.T * np.sum(bg.phi * mass_bg))
+                sel = inside & (ti >= y0) & (ti < y1)
+                types = pd.Series(mt[sel]).value_counts().to_dict()
+                rows.append({"area": f"{lo0:g}-{lo1:g}E {la0:g}-{la1:g}N",
+                             "year": int(ylab.year), "observed": int(sel.sum()),
+                             "expected_background": e_bg, "expected_triggered": e_trig,
+                             "expected": e_bg + e_trig,
+                             "mag_types": {str(t): int(n) for t, n in types.items()}})
+    df = pd.DataFrame(rows)
+    # Sum over areas must reproduce the fit's yearly expected counts.
+    # Runs fitted before fit.json carried "yearly" skip this check.
+    tot = df.groupby("year")["expected"].sum().to_numpy()
+    check = None
+    if "yearly" in s:
+        check = float(np.max(np.abs(tot - np.asarray(s["yearly"]["expected"]))))
+    out = {"run": str(run), "areas_lon": AREA_LON, "areas_lat": AREA_LAT,
+           "expected_per_year_all_areas": tot.tolist(),
+           "check_sum_vs_fit_yearly_max_abs": check, "rows": rows}
+    _write_json(run / "areas.json", out)
+    piv = df.pivot(index="area", columns="year", values=["observed", "expected"])
+    with pd.option_context("display.width", 200, "display.max_columns", 30):
+        print(piv.round(0).astype(int))
+        print("expected per year, all areas:", np.round(tot, 1))
+        print("sum over areas minus fit's yearly expected, max abs:", check)
     return 0
 
 
@@ -320,6 +400,8 @@ def main(argv=None):
     f.add_argument("--eps", type=float, default=5.0)
     f.add_argument("--n-theta", type=int, default=72)
     f.add_argument("--outer-max", type=int, default=25)
+    f.add_argument("--taper", action="store_true",
+                   help="Omori decay with an exponential cutoff time (a ninth parameter)")
     f.add_argument("--out", required=True)
     f.set_defaults(func=fit_cmd)
 
@@ -334,6 +416,10 @@ def main(argv=None):
     pl.add_argument("--tag")
     pl.add_argument("--basemap", default="data/basemap")
     pl.set_defaults(func=plot_cmd)
+
+    ar = sub.add_parser("areas")
+    ar.add_argument("--run", required=True)
+    ar.set_defaults(func=areas_cmd)
 
     a = p.parse_args(argv)
     return a.func(a)
