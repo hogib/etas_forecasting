@@ -224,3 +224,52 @@ def test_mask_after_large_event_starts_on_its_day():
     k = [c["cell"] for c in cells].index("r07c19")             # 35.0-35.5 E, 39.0-39.5 N
     assert hit[k, 10:15].all()
     assert hit.any(1).sum() < 10                                # only cells within 50 km
+
+
+def test_validation_allowance_stops_at_the_test_years():
+    protocol.check_end(np.datetime64("2016-01-01"), allow_validation=True)
+    with pytest.raises(ValueError):
+        protocol.check_end(np.datetime64("2016-01-02"), allow_validation=True)
+    with pytest.raises(ValueError):
+        protocol.check_end(np.datetime64("2015-01-01"))
+
+
+def test_kappa_recovers_a_planted_triggering_scale():
+    from etas_forecasting import valcheck
+    rng = np.random.default_rng(3)
+    Eb = rng.gamma(2.0, 1.0, (40, 60))
+    Et = rng.gamma(0.3, 3.0, (40, 60))
+    share = Eb + 2.0 * Et
+    O = np.stack([rng.multinomial(200, share[:, j] / share[:, j].sum()) for j in range(60)], axis=1)
+    k, gain = valcheck.kappa(O.astype(float), Eb, Et)
+    assert abs(np.log(k / 2.0)) < 0.1 and gain > 0, (k, gain)
+    k1, _ = valcheck.kappa(np.round(50 * (Eb + Et)), Eb, Et)
+    assert abs(np.log(k1)) < 0.05, k1
+
+
+def test_dispersion_is_zero_under_a_common_factor():
+    from etas_forecasting import valcheck
+    E = np.array([10.0, 40.0, 5.0, 0.0])
+    R, d = valcheck.dispersion(0.7 * E, E)
+    assert abs(R - 0.7) < 1e-12 and d < 1e-12
+    assert valcheck.dispersion(np.array([20.0, 28.0, 3.5, 0.0]), E)[1] > 10
+
+
+def test_fixed_parameter_stays_fixed(synthetic):
+    ev, reg = synthetic
+    w = model.Window(ev, 3.5, 300.0, 1500.0, reg)
+    bg = model.Background(w.x_t, w.y_t, 1200.0, reg)
+    res = model.fit(w, bg, outer_max=1, maxiter=8, log=lambda s: None, fixed={"alpha": 1.3})
+    assert abs(res["params"]["alpha"] - 1.3) < 1e-9
+    assert abs(res["params"]["A"] - model.INIT["A"]) > 1e-6
+
+
+def test_kappa_at_events_recovers_a_planted_scale_under_any_common_factor():
+    from etas_forecasting import valcheck
+    rng = np.random.default_rng(5)
+    b, t = rng.gamma(2.0, 1.0, 3000), rng.gamma(0.3, 3.0, 3000)
+    pr = b + 2.0 * t
+    i = rng.choice(3000, size=4000, p=pr / pr.sum())
+    k, gain = valcheck.kappa_events(b[i], t[i], b.sum(), t.sum())
+    k2, _ = valcheck.kappa_events(7.0 * b[i], 7.0 * t[i], b.sum(), t.sum())
+    assert abs(np.log(k / 2.0)) < 0.15 and gain > 0 and abs(k - k2) < 1e-4, (k, k2, gain)

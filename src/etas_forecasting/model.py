@@ -402,7 +402,8 @@ class Background:
         return days / self.T * np.sum(phi * self.mass)
 
 
-def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print, periods=None):
+def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print, periods=None,
+        fixed=None):
     """Alternates smoothing and maximum likelihood until phi settles.
 
     Args:
@@ -415,6 +416,7 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print, period
         maxiter: Most optimizer iterations per round.
         log: Line logger.
         periods: Optional Periods, one background factor per period.
+        fixed: Optional dict of parameters held at the given values (profile fits).
 
     Returns:
         dict with theta, params, nll, rounds, converged, and per-round history.
@@ -424,6 +426,11 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print, period
     bounds = list(BOUNDS_TAPERED if tapered else BOUNDS)
     names = NAMES + (("tau",) if tapered else ())
     nb = len(theta)
+    if fixed:
+        theta = to_theta({**from_theta(theta), **fixed})
+        for name in fixed:
+            i = names.index(name)
+            bounds[i] = (theta[i], theta[i])
     if periods is not None:
         theta = np.r_[theta, np.zeros(periods.K - 1)]
         bounds += [(np.log(0.05), np.log(20.0))] * (periods.K - 1)

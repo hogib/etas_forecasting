@@ -106,14 +106,19 @@ def expected_counts(P, w, bg, cells, day_edges, factors=None, mode=None, n_theta
     return E_bg, E_trig
 
 
-def observed_counts(w, cells, day_edges):
-    """Target events per cell and day, (n_cells, n_days)."""
+def event_cells(w, cells, day_edges):
+    """Cell index and day index of each target event (-1 or out of range when outside)."""
     lon, lat, t = w.ev.lon[w.tgt], w.ev.lat[w.tgt], w.ev.t[w.tgt]
     r = np.floor((lat - GRID_LAT0) / CELL_DEG).astype(int)
     c = np.floor((lon - GRID_LON0) / CELL_DEG).astype(int)
     index = {(cl["row"], cl["col"]): i for i, cl in enumerate(cells)}
     ci = np.array([index.get((a, b), -1) for a, b in zip(r, c)])
-    di = np.searchsorted(day_edges, t, side="right") - 1
+    return ci, np.searchsorted(day_edges, t, side="right") - 1
+
+
+def observed_counts(w, cells, day_edges):
+    """Target events per cell and day, (n_cells, n_days)."""
+    ci, di = event_cells(w, cells, day_edges)
     O = np.zeros((len(cells), len(day_edges) - 1), dtype=np.int32)
     ok = (ci >= 0) & (di >= 0) & (di < O.shape[1])
     np.add.at(O, (ci[ok], di[ok]), 1)

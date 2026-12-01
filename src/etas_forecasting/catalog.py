@@ -52,7 +52,8 @@ def read_afad(path):
     return df[df["dt"].notna()].reset_index(drop=True), bad
 
 
-def load(path, mag_min, start, end, region, aux_box=protocol.AUX_BOX, allow_heldout=False):
+def load(path, mag_min, start, end, region, aux_box=protocol.AUX_BOX, allow_heldout=False,
+         allow_validation=False):
     """Events of magnitude >= mag_min in the auxiliary box, start <= t < end.
 
     Args:
@@ -62,11 +63,12 @@ def load(path, mag_min, start, end, region, aux_box=protocol.AUX_BOX, allow_held
         region: geo.Region of the target.
         aux_box: (lon0, lon1, lat0, lat1) of events kept as triggers.
         allow_heldout: Lifts the guard on windows after the training years.
+        allow_validation: Opens the validation years only; the test years stay refused.
 
     Returns:
         Events.
     """
-    protocol.check_end(end, allow_heldout)
+    protocol.check_end(end, allow_heldout, allow_validation)
     df, _ = read_afad(path)
     dt = df["dt"].to_numpy("datetime64[s]")
     lon, lat = df["Longitude"].to_numpy(float), df["Latitude"].to_numpy(float)

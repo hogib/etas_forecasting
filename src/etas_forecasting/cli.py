@@ -1,4 +1,4 @@
-"""etas-forecasting {check-catalog, fit, score, plot, areas, labels}.
+"""etas-forecasting {check-catalog, fit, score, plot, areas, labels, val-check, sequences}.
 
     etas-forecasting check-catalog --catalog data/catalog/X.csv --out runs/catalog_check
     etas-forecasting fit --catalog X.csv --mag-min 3.5 --fit-start 2009-01-01 \
@@ -7,8 +7,12 @@
     etas-forecasting plot --run runs/m35 --out lab_report/figures
     etas-forecasting areas --run runs/m35
     etas-forecasting labels --run runs/m35 --out runs/m35/labels
+    etas-forecasting labels --run runs/m35 --end 2016-01-01 --allow-validation --out runs/m35/labels_2009_2015
+    etas-forecasting val-check --labels runs/m35/labels_2009_2015 --out runs/m35/valcheck
+    etas-forecasting sequences --run runs/m35 --labels runs/m35/labels --out runs/m35/sequences
 
-Every command refuses windows that reach past 2014-01-01 (validation and test).
+Every command refuses windows that reach past 2014-01-01 (validation and test), except
+labels with --allow-validation and val-check on its output, which stop at 2016-01-01.
 Outputs go to a temporary name first; provenance.json is written last.
 """
 import argparse
@@ -24,7 +28,7 @@ import numpy as np
 import pandas as pd
 import scipy
 
-from etas_forecasting import catalog, geo, labels, model, protocol
+from etas_forecasting import catalog, geo, labels, model, protocol, sequences, valcheck
 
 
 def _git_commit():
@@ -125,8 +129,11 @@ def fit_cmd(a):
         periods = model.Periods(protocol.to_days(ed.to_numpy("datetime64[s]")), w, mode)
         log(f"factor per calendar year on the {'whole intensity' if mode == 'all' else 'background'}"
             f", {periods.K} periods, first fixed at 1")
+    fixed = {k: float(v) for k, v in (kv.split("=") for kv in a.fix or [])}
+    if fixed:
+        log(f"held fixed: {fixed}")
     res = model.fit(w, bg, init=model.INIT_TAPERED if a.taper else model.INIT, periods=periods,
-                    outer_max=a.outer_max, log=log)
+                    outer_max=a.outer_max, log=log, fixed=fixed or None)
     log(f"fit done in {time.time() - t0:.0f} s, converged={res['converged']}, "
         f"nll {res['nll']:.3f}")
 
@@ -325,15 +332,57 @@ def areas_cmd(a):
     return 0
 
 
+def _forward_window(st, region, end, allow_validation):
+    """The fit's window extended to `end`: later events are targets and triggers, nothing is refitted."""
+    ev = catalog.load(st.catalog, st.mag_min, st.burn_start, np.datetime64(end), region,
+                      allow_validation=allow_validation)
+    return model.Window(ev, st.mag_min, float(protocol.to_days(np.datetime64(st.fit_start))),
+                        float(protocol.to_days(np.datetime64(end))), region, st.n_theta)
+
+
+def _contrast_diag(O, E, E_bg, keep, window):
+    """Contrast diagnostics on non-overlapping windows over the kept cell-days of one segment."""
+    Ok, Ek, Ebk = np.where(keep, O, 0), np.where(keep, E, 0.0), np.where(keep, E_bg, 0.0)
+    Ow, Ew = labels.windows(Ok, Ek, window)
+    N = labels.contrast(Ow, Ew)[2]
+    ll_etas = labels.conditional_loglik(Ow, Ew)
+    ll_unif = labels.conditional_loglik(Ow, np.where(Ew > 0, 1.0, 0.0))
+    ll_bg = labels.conditional_loglik(Ow, labels.windows(Ok, Ebk, window)[1])
+    n_ev = int(N.sum())
+    return {"window_days": window, "n_windows": int(Ow.shape[1]), "events": n_ev,
+            "empty_windows": int((N == 0).sum()), "median_events_per_window": float(np.median(N)),
+            "conditional_loglik_etas": ll_etas,
+            "conditional_loglik_background_only": ll_bg,
+            "conditional_loglik_uniform": ll_unif,
+            "gain_per_event_etas_over_background_only": (ll_etas - ll_bg) / max(n_ev, 1),
+            "gain_per_event_etas_over_uniform": (ll_etas - ll_unif) / max(n_ev, 1),
+            "cell_days_masked": float(1 - keep.mean()),
+            "events_masked": float(1 - Ok.sum() / max(O.sum(), 1))}
+
+
 def labels_cmd(a):
     """Observed and expected counts per 0.5 degree cell and day of a fit window, and
-    contrast-label diagnostics on windows of --window days."""
+    contrast-label diagnostics on windows of --window days.
+
+    With --end after the fit window (and --allow-validation), the fitted parameters and the
+    fitted background are run forward on the later catalog: the expectation of every day uses
+    the actual history up to it, nothing is refitted, and the later segment gets its own
+    diagnostics on windows that start at the end of the fit window."""
     run = Path(a.run)
     out = _fresh_dir(a.out)
     s, st, region, w, bg = _rebuild_fit(run)
     P = s["params"]
     cells = labels.cells_in_box()
-    days = pd.date_range(st.fit_start, st.fit_end, freq="D")
+    end = a.end or st.fit_end
+    forward = np.datetime64(end) > np.datetime64(st.fit_end)
+    if forward:
+        if "r1" in P:
+            print("a fit with yearly factors has no factor for later years; not run forward",
+                  file=sys.stderr)
+            return 1
+        w = _forward_window(st, region, end, a.allow_validation)
+    days = pd.date_range(st.fit_start, end, freq="D")
+    n_fit = int((days[:-1] < pd.Timestamp(st.fit_end)).sum())
     edges = protocol.to_days(days.to_numpy("datetime64[s]")).astype(float)
     factors, mode = None, None
     if "r1" in P:
@@ -355,49 +404,164 @@ def labels_cmd(a):
         ref = s["yearly"]["expected"]
     elif (run / "areas.json").exists():
         ref = json.loads((run / "areas.json").read_text()).get("expected_per_year_all_areas")
-    check = None if ref is None else float(np.max(np.abs(
-        np.array([e for _, e in per_year.values()]) - np.asarray(ref))))
+    exp_fit = np.array([e for y, (_, e) in per_year.items() if y < pd.Timestamp(st.fit_end).year])
+    check = None if ref is None else float(np.max(np.abs(exp_fit - np.asarray(ref))))
     print("max abs difference to the fit's yearly expectation:", check)
 
     keep = labels.mask_after_large(w.ev, cells, edges, a.mask_mag, a.mask_km, a.mask_days)
     print(f"mask: M>={a.mask_mag} within {a.mask_km:g} km for {a.mask_days:g} days; "
           f"{1 - keep.mean():.3f} of cell-days and {1 - O[keep].sum() / O.sum():.3f} of events masked")
-    full = {"observed": O, "expected": E}
-    O, E, E_bg_k = np.where(keep, O, 0), np.where(keep, E, 0.0), np.where(keep, E_bg, 0.0)
 
-    # Contrast diagnostics on non-overlapping windows, over the kept cell-days.
-    Ow, Ew = labels.windows(O, E, a.window)
-    res, pi, N = labels.contrast(Ow, Ew)
-    ll_etas = labels.conditional_loglik(Ow, Ew)
-    ll_unif = labels.conditional_loglik(Ow, np.where(Ew > 0, 1.0, 0.0))
-    Eb_w = labels.windows(O, E_bg_k, a.window)[1]
-    ll_bg = labels.conditional_loglik(Ow, Eb_w)
-    n_ev = int(N.sum())
-    diag = {"window_days": a.window, "n_windows": int(Ow.shape[1]), "events": n_ev,
-            "conditional_loglik_etas": ll_etas,
-            "conditional_loglik_background_only": ll_bg,
-            "conditional_loglik_uniform": ll_unif,
-            "gain_per_event_etas_over_background_only": (ll_etas - ll_bg) / n_ev,
-            "gain_per_event_etas_over_uniform": (ll_etas - ll_unif) / n_ev,
+    # Contrast diagnostics per segment: the fit window, and the days run forward after it.
+    sl = slice(0, n_fit)
+    diag = {**_contrast_diag(O[:, sl], E[:, sl], E_bg[:, sl], keep[:, sl], a.window),
             "max_abs_diff_yearly": check, "events_outside_cells": outside,
-            "mask": {"mag": a.mask_mag, "km": a.mask_km, "days": a.mask_days,
-                     "cell_days_masked": float(1 - keep.mean()),
-                     "events_masked": float(1 - O.sum() / full["observed"].sum())}}
+            "mask": {"mag": a.mask_mag, "km": a.mask_km, "days": a.mask_days}}
+    if forward:
+        sl = slice(n_fit, None)
+        diag["forward"] = {"start": str(st.fit_end), "end": str(end),
+                           **_contrast_diag(O[:, sl], E[:, sl], E_bg[:, sl], keep[:, sl], a.window)}
     print(json.dumps(diag, indent=2))
 
     tmp = out / "labels.tmp.npz"
     np.savez_compressed(tmp, cells=np.array([c["cell"] for c in cells]),
                         days=np.array([str(d.date()) for d in days[:-1]]),
-                        observed=full["observed"].astype(np.int16),
-                        expected=full["expected"].astype(np.float32),
+                        observed=O.astype(np.int16), expected=E.astype(np.float32),
                         expected_background=E_bg.astype(np.float32), keep=keep)
     tmp.replace(out / "labels.npz")
     pd.DataFrame(cells).to_csv(out / "cells.csv", index=False)
     _write_json(out / "diagnostics.json", {**diag, "per_year": per_year})
-    _provenance(out, {"run": str(run), "fit_settings": s["settings"],
+    _provenance(out, {"run": str(run), "fit_settings": s["settings"], "end": str(end),
+                      "allow_validation": bool(a.allow_validation),
+                      "catalog_sha256": catalog.sha256(st.catalog),
                       "outputs": ["labels.npz", "cells.csv", "diagnostics.json"]})
     if O.sum() == 0:
         print("no events in any cell", file=sys.stderr)
+        return 1
+    return 0
+
+
+def val_check_cmd(a):
+    """Applies the criterion of valcheck.py to labels run forward over 2014-2015."""
+    lab_dir = Path(a.labels)
+    out = _fresh_dir(a.out)
+    lab = np.load(lab_dir / "labels.npz")
+    prov = json.loads((lab_dir / "provenance.json").read_text())
+    st = argparse.Namespace(**prov["fit_settings"])
+    end = np.datetime64(prov["end"])
+    protocol.check_end(end, allow_validation=True)
+    cells = pd.read_csv(lab_dir / "cells.csv").to_dict("records")
+    assert [c["cell"] for c in cells] == list(lab["cells"])
+    stats = valcheck.per_year(lab, cells, AREA_LON, AREA_LAT, a.window)
+
+    # C2e: background and triggered parts of the training fit at each event on a kept cell-day.
+    s, st_fit, region, _, bg = _rebuild_fit(Path(prov["run"]))
+    w = _forward_window(st_fit, region, str(end), True)
+    edges = protocol.to_days(pd.date_range(st.fit_start, str(end), freq="D")
+                             .to_numpy("datetime64[s]")).astype(float)
+    ci, di = labels.event_cells(w, cells, edges)
+    bpart, tpart = model.intensity_parts(model.to_theta(s["params"]), w, bg.density(w.x_t, w.y_t))
+    kept = lab["keep"][ci, di]
+    ev_year = np.array([int(d[:4]) for d in lab["days"]])[di]
+    for y, row in stats.items():
+        sel = kept & (ev_year == y)
+        assert sel.sum() == row["observed_kept"], (y, sel.sum(), row["observed_kept"])
+        B = row["expected_background_kept"]
+        row["kappa_event"], row["kappa_event_loglik_gain"] = valcheck.kappa_events(
+            bpart[sel], tpart[sel], B, row["expected_kept"] - B)
+        row["triggered_share_at_events"] = float(np.mean(tpart[sel] / (bpart[sel] + tpart[sel])))
+
+    # Magnitudes of the target box per year: b at the cutoff, by reported type, types per sub-area.
+    df, _ = catalog.read_afad(st.catalog)
+    box = protocol.TARGET_BOX
+    df = df[(df["dt"] >= pd.Timestamp(st.fit_start)) & (df["dt"] < pd.Timestamp(str(end)))
+            & df["Longitude"].between(box[0], box[1]) & df["Latitude"].between(box[2], box[3])]
+    df = df[np.round(df["Magnitude"].to_numpy(float), 1) >= st.mag_min - 1e-9]
+    mags = []
+    for year, g in df.groupby(df["dt"].dt.year):
+        m = np.round(g["Magnitude"].to_numpy(float), 1)
+        b, se, n = valcheck.b_value(m, st.mag_min)
+        row = {"year": int(year), "n": n, "b": b, "b_se": se, "types": {}, "mw_share_by_area": {}}
+        for t, gt in g.groupby("Type"):
+            bt, set_, nt = valcheck.b_value(np.round(gt["Magnitude"].to_numpy(float), 1), st.mag_min)
+            row["types"][str(t)] = {"n": nt, "b": bt, "b_se": set_,
+                                    "n_ge_4": int((gt["Magnitude"] >= 3.95).sum())}
+        ai = (np.searchsorted(AREA_LON, g["Longitude"], side="right") - 1).clip(0, 3) * 2 \
+            + (np.searchsorted(AREA_LAT, g["Latitude"], side="right") - 1).clip(0, 1)
+        is_mw = g["Type"].astype(str).str.upper().str.startswith("MW").to_numpy()
+        for k in range(8):
+            if (ai == k).any():
+                row["mw_share_by_area"][k] = [int((ai == k).sum()), float(is_mw[ai == k].mean())]
+        mags.append(row)
+    b_year = {r["year"]: r["b"] for r in mags}
+    fit_end_year = pd.Timestamp(st.fit_end).year
+    train = [y for y in stats if y < fit_end_year]
+    val = [y for y in stats if y >= fit_end_year]
+    if not val:
+        print("the labels hold no year after the fit window", file=sys.stderr)
+        return 1
+    ver = valcheck.verdict(stats, b_year, train, val)
+    for y in stats:
+        s_ = stats[y]
+        print(f"{y}: kept O/E {s_['observed_kept']:.0f}/{s_['expected_kept']:.1f} "
+              f"(all {s_['observed_all']:.0f}/{s_['expected_all']:.1f}) R {s_['ratio_kept']:.2f}  "
+              f"dispersion {s_['dispersion']:.1f}  kappa at events {s_['kappa_event']:.2f} "
+              f"(+{s_['kappa_event_loglik_gain']:.1f} nats; window kappa {s_['kappa_window']:.1f})  "
+              f"triggered share {s_['triggered_share_at_events']:.2f}  gain over background-only "
+              f"{s_['gain_per_event_etas_over_background_only']:.2f}  b {b_year[y]:.2f}")
+    print(json.dumps(ver, indent=2))
+    _write_json(out / "valcheck.json", {"per_year": stats, "magnitudes": mags, **ver})
+    _provenance(out, {"labels": str(lab_dir), "labels_sha256": catalog.sha256(lab_dir / "labels.npz"),
+                      "catalog": st.catalog, "catalog_sha256": catalog.sha256(st.catalog),
+                      "window": a.window, "outputs": ["valcheck.json"]})
+    return 0
+
+
+def sequences_cmd(a):
+    """Productivity by parent magnitude and counts around the large events (sequences.py)."""
+    run = Path(a.run)
+    out = _fresh_dir(a.out)
+    s, st, region, w, bg = _rebuild_fit(run)
+    P = s["params"]
+    if "r1" in P or "tau" in P:
+        print("sequences needs a fit without yearly factors or taper", file=sys.stderr)
+        return 1
+    ev = w.ev
+    mag = w.m + st.mag_min
+    obs, exp, k = sequences.parents(P, w, bg.density(w.x_t, w.y_t))
+    by_mag = sequences.by_magnitude(mag, obs, exp, k)
+    print(f"direct aftershocks, all parents: observed {obs.sum():.1f}, expected {exp.sum():.1f}")
+    print(pd.DataFrame(by_mag).round(1).to_string(index=False))
+
+    lab = np.load(Path(a.labels) / "labels.npz")
+    cells = pd.read_csv(Path(a.labels) / "cells.csv").to_dict("records")
+    n_days = int((pd.Timestamp(st.fit_end) - pd.Timestamp(st.fit_start)).days)
+    assert lab["days"][0] == st.fit_start and len(lab["days"]) >= n_days
+    O = lab["observed"][:, :n_days].astype(float)
+    E = lab["expected"][:, :n_days].astype(float)
+    edges = float(protocol.to_days(np.datetime64(st.fit_start))) + np.arange(n_days + 1.0)
+    rows = []
+    for i in sequences.heads(ev, mag, w.t1, w.t2, a.km, a.days):
+        t = sequences.lag_table(ev, i, cells, edges, O, E, a.km)
+        o = sum(r["observed"] for r in t["rows"])
+        e = sum(r["expected"] for r in t["rows"])
+        rows.append({"time": str(protocol.from_days(ev.t[i])), "lon": float(ev.lon[i]),
+                     "lat": float(ev.lat[i]), "mag": float(mag[i]), "mag_type": str(ev.mag_type[i]),
+                     "direct_observed": float(obs[i]), "direct_expected": float(exp[i]),
+                     "k_unlimited": float(k[i]), "observed": o, "expected": e, **t})
+        print(f"\n{rows[-1]['time']}  M{mag[i]:.1f} {ev.mag_type[i]}  {ev.lon[i]:.2f}E {ev.lat[i]:.2f}N  "
+              f"direct {obs[i]:.1f} obs / {exp[i]:.1f} exp (k {k[i]:.0f});  within {a.km:g} km: "
+              f"{o:.0f} obs / {e:.1f} exp;  year before {t['year_before']['observed']:.0f} / "
+              f"{t['year_before']['expected']:.1f}")
+        print("   days  " + "  ".join(f"{r['day_from']}-{r['day_to']}: {r['observed']:.0f}/{r['expected']:.1f}"
+                                      for r in t["rows"]))
+    _write_json(out / "sequences.json", {"run": str(run), "params": P, "by_parent_magnitude": by_mag,
+                                         "km": a.km, "days": a.days, "heads": rows})
+    _provenance(out, {"run": str(run), "labels": str(a.labels),
+                      "labels_sha256": catalog.sha256(Path(a.labels) / "labels.npz"),
+                      "catalog_sha256": catalog.sha256(st.catalog), "outputs": ["sequences.json"]})
+    if not rows:
+        print("no head event in the window", file=sys.stderr)
         return 1
     return 0
 
@@ -506,6 +670,8 @@ def main(argv=None):
                    help="one background factor per calendar year, the first fixed at 1")
     f.add_argument("--yearly-catalog", action="store_true",
                    help="one factor per calendar year on the whole intensity, the first fixed at 1")
+    f.add_argument("--fix", action="append", metavar="NAME=VALUE",
+                   help="hold a parameter at a value (profile fits), e.g. --fix alpha=2.0")
     f.add_argument("--out", required=True)
     f.set_defaults(func=fit_cmd)
 
@@ -532,7 +698,24 @@ def main(argv=None):
     lb.add_argument("--mask-mag", type=float, default=labels.MASK_MAG)
     lb.add_argument("--mask-km", type=float, default=labels.MASK_KM)
     lb.add_argument("--mask-days", type=float, default=labels.MASK_DAYS)
+    lb.add_argument("--end", help="run the fit forward to this date (default: the fit's end)")
+    lb.add_argument("--allow-validation", action="store_true",
+                    help="open 2014-2015 for --end; the test years stay refused")
     lb.set_defaults(func=labels_cmd)
+
+    vc = sub.add_parser("val-check")
+    vc.add_argument("--labels", required=True, help="labels run forward with --end 2016-01-01")
+    vc.add_argument("--window", type=int, default=14)
+    vc.add_argument("--out", required=True)
+    vc.set_defaults(func=val_check_cmd)
+
+    sq = sub.add_parser("sequences")
+    sq.add_argument("--run", required=True)
+    sq.add_argument("--labels", required=True, help="cell-day labels of the same run")
+    sq.add_argument("--km", type=float, default=labels.MASK_KM)
+    sq.add_argument("--days", type=float, default=labels.MASK_DAYS)
+    sq.add_argument("--out", required=True)
+    sq.set_defaults(func=sequences_cmd)
 
     a = p.parse_args(argv)
     return a.func(a)
