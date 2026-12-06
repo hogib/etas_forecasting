@@ -28,7 +28,7 @@ import numpy as np
 import pandas as pd
 import scipy
 
-from etas_forecasting import catalog, geo, labels, model, protocol, sequences, valcheck
+from etas_forecasting import catalog, geo, labels, model, protocol, seqmodel, sequences, valcheck
 
 
 def _git_commit():
@@ -132,15 +132,30 @@ def fit_cmd(a):
     fixed = {k: float(v) for k, v in (kv.split("=") for kv in a.fix or [])}
     if fixed:
         log(f"held fixed: {fixed}")
+    ext, heads = None, None
+    if a.seq_productivity or a.seq_aniso:
+        if a.taper or periods is not None:
+            log("sequence extensions need the untapered kernel and no yearly factors")
+            return 1
+        heads = seqmodel.define(ev, t1, t2, productivity=a.seq_productivity, aniso=a.seq_aniso)
+        ext = seqmodel.Extension(w, heads)
+        for h in seqmodel.heads_to_json(heads):
+            log(f"sequence {h['time'][:10]} M{h['mag']:.1f} {h['lon']:.2f}E {h['lat']:.2f}N: "
+                f"{h['n_members']} members, free factor {h['free']}, axis ratio {h['axis']:.2f} "
+                f"at {h['theta_deg']:.0f} deg from east")
     res = model.fit(w, bg, init=model.INIT_TAPERED if a.taper else model.INIT, periods=periods,
-                    outer_max=a.outer_max, log=log, fixed=fixed or None)
+                    outer_max=a.outer_max, log=log, fixed=fixed or None, ext=ext)
     log(f"fit done in {time.time() - t0:.0f} s, converged={res['converged']}, "
         f"nll {res['nll']:.3f}")
 
     # Diagnostics on the fit window.
     u_t = bg.density(w.x_t, w.y_t)
-    bpart, tpart = model.intensity_parts(res["theta"], w, u_t, periods)
-    Lam = model.transformed_times(res["theta"], w, bg.expected(1.0), periods)
+    if ext is not None:
+        bpart, tpart = ext.parts(res["theta"], w, u_t)
+        Lam = ext.transformed_times(res["theta"], w, bg.expected(1.0))
+    else:
+        bpart, tpart = model.intensity_parts(res["theta"], w, u_t, periods)
+        Lam = model.transformed_times(res["theta"], w, bg.expected(1.0), periods)
     gaps = np.diff(np.r_[0.0, Lam])
     from scipy.stats import kstest
     ks = kstest(gaps, "expon")
@@ -193,6 +208,17 @@ def fit_cmd(a):
         "transformed_time_total": float(Lam[-1]), "ks_interevent_exp": {
             "statistic": float(ks.statistic), "pvalue": float(ks.pvalue)},
     }
+    if ext is not None:
+        nb = len(model.NAMES)
+        summary["sequences"] = seqmodel.heads_to_json(heads, res["theta"][nb:], ext.names)
+        psi_t = np.exp(ext.logpsi(res["theta"][nb:]))[w.tgt]
+        summary["branching_ratio_effective"] = float(summary["branching_ratio"] * psi_t.mean())
+        summary["n_parameters"] = len(res["theta"])
+        obs, exp_ = ext.parents(res["theta"], w, u_t)
+        summary["direct_aftershocks_by_sequence"] = [
+            {"head": h["time"], "observed": float(obs[ext.seq == k].sum()),
+             "expected": float(exp_[ext.seq == k].sum())}
+            for k, h in enumerate(summary["sequences"])]
     _write_json(out / "fit.json", summary)
     _provenance(out, {"catalog": a.catalog, "catalog_sha256": catalog.sha256(a.catalog),
                       "outputs": ["fit.json", "events.csv", "background.npz", "fit.log"]})
@@ -213,6 +239,13 @@ def _rebuild_fit(run_dir):
     bg.phi = pd.read_csv(run_dir / "events.csv")["phi"].to_numpy()
     assert len(bg.phi) == w.n_t
     return s, st, region, w, bg
+
+
+def _extension(s, w):
+    """The sequence extension of a fit (psi held at the fitted values) on window w, or None."""
+    if "sequences" not in s:
+        return None
+    return seqmodel.Extension(w, seqmodel.heads_from_json(s["sequences"]))
 
 
 def score_cmd(a):
@@ -360,6 +393,16 @@ def _contrast_diag(O, E, E_bg, keep, window):
             "events_masked": float(1 - Ok.sum() / max(O.sum(), 1))}
 
 
+def _top_cells(O, E, cells, window, n=8):
+    """Cells with the largest sums of contrast residuals over the windows, and the largest sum."""
+    Ow, Ew = labels.windows(O, E, window)
+    R = labels.contrast(Ow, np.where(Ew > 0, Ew, 0.0))[0]
+    tot = np.nan_to_num(R).sum(1)
+    order = np.argsort(-np.abs(tot))[:n]
+    return [{"cell": cells[i]["cell"], "lon": cells[i]["lon"], "lat": cells[i]["lat"],
+             "observed": int(Ow[i].sum()), "sum_contrast": float(tot[i])} for i in order]
+
+
 def labels_cmd(a):
     """Observed and expected counts per 0.5 degree cell and day of a fit window, and
     contrast-label diagnostics on windows of --window days.
@@ -375,6 +418,9 @@ def labels_cmd(a):
     cells = labels.cells_in_box()
     end = a.end or st.fit_end
     forward = np.datetime64(end) > np.datetime64(st.fit_end)
+    if forward and "sequences" in s:
+        print("a fit with sequence extensions is not run past its fit window", file=sys.stderr)
+        return 1
     if forward:
         if "r1" in P:
             print("a fit with yearly factors has no factor for later years; not run forward",
@@ -393,7 +439,8 @@ def labels_cmd(a):
         r = np.r_[1.0, [P[f"r{k}"] for k in range(1, 99) if f"r{k}" in P]]
         factors = r[days[:-1].year - days[0].year]
     t0 = time.time()
-    E_bg, E_tr = labels.expected_counts(P, w, bg, cells, edges, factors, mode, st.n_theta)
+    ext = _extension(s, w)
+    E_bg, E_tr = labels.expected_counts(P, w, bg, cells, edges, factors, mode, st.n_theta, ext=ext)
     O, outside = labels.observed_counts(w, cells, edges)
     E = E_bg + E_tr
     print(f"{len(cells)} cells x {O.shape[1]} days in {time.time() - t0:.0f} s; "
@@ -424,6 +471,9 @@ def labels_cmd(a):
         sl = slice(n_fit, None)
         diag["forward"] = {"start": str(st.fit_end), "end": str(end),
                            **_contrast_diag(O[:, sl], E[:, sl], E_bg[:, sl], keep[:, sl], a.window)}
+    diag["top_cells"] = {"unmasked": _top_cells(O[:, :n_fit], E[:, :n_fit], cells, a.window),
+                         "masked": _top_cells(np.where(keep, O, 0)[:, :n_fit],
+                                              np.where(keep, E, 0.0)[:, :n_fit], cells, a.window)}
     print(json.dumps(diag, indent=2))
 
     tmp = out / "labels.tmp.npz"
@@ -534,7 +584,13 @@ def sequences_cmd(a):
         return 1
     ev = w.ev
     mag = w.m + st.mag_min
-    obs, exp, k = sequences.parents(P, w, bg.density(w.x_t, w.y_t))
+    ext = _extension(s, w)
+    if ext is None:
+        obs, exp, k = sequences.parents(P, w, bg.density(w.x_t, w.y_t))
+    else:
+        theta = model.to_theta({n: P[n] for n in model.NAMES})
+        obs, exp = ext.parents(theta, w, bg.density(w.x_t, w.y_t))
+        k = ext.productivity(theta, w)[0]
     by_mag = sequences.by_magnitude(mag, obs, exp, k)
     print(f"direct aftershocks, all parents: observed {obs.sum():.1f}, expected {exp.sum():.1f}")
     print(pd.DataFrame(by_mag).round(1).to_string(index=False))
@@ -760,6 +816,10 @@ def main(argv=None):
                    help="one background factor per calendar year, the first fixed at 1")
     f.add_argument("--yearly-catalog", action="store_true",
                    help="one factor per calendar year on the whole intensity, the first fixed at 1")
+    f.add_argument("--seq-productivity", action="store_true",
+                   help="a free productivity factor per sequence of an M>=5.5 head (seqmodel.py)")
+    f.add_argument("--seq-aniso", action="store_true",
+                   help="kernel oriented along each sequence's aftershock zone (seqmodel.py)")
     f.add_argument("--fix", action="append", metavar="NAME=VALUE",
                    help="hold a parameter at a value (profile fits), e.g. --fix alpha=2.0")
     f.add_argument("--out", required=True)

@@ -67,7 +67,8 @@ def cell_masses(cells, x, y, reach_km, mass_fn, n_theta=72):
     return M
 
 
-def expected_counts(P, w, bg, cells, day_edges, factors=None, mode=None, n_theta=72):
+def expected_counts(P, w, bg, cells, day_edges, factors=None, mode=None, n_theta=72, ext=None,
+                    day_ahead=False):
     """ETAS-expected target events per cell and day.
 
     Args:
@@ -78,6 +79,9 @@ def expected_counts(P, w, bg, cells, day_edges, factors=None, mode=None, n_theta
         day_edges: Day boundaries in model days, length n_days + 1.
         factors: Optional factor per day (yearly factor models).
         mode: "background" or "all" for factor fits.
+        ext: Optional seqmodel.Extension on w (productivity per sequence, oriented kernel).
+        day_ahead: If true, each day counts only the triggers before the day's start (a one-day
+            forecast); otherwise triggers earlier the same day count too (the compensator).
 
     Returns:
         (E_background, E_triggered), each (n_cells, n_days).
@@ -85,11 +89,17 @@ def expected_counts(P, w, bg, cells, day_edges, factors=None, mode=None, n_theta
     q = P["q"]
     sig = P["D"] * np.exp(P["gamma"] * w.m)
     reach = np.sqrt(sig * (TAIL_MASS ** (-1.0 / (q - 1)) - 1))
-    Mt = cell_masses(cells, w.ev.x, w.ev.y, reach,
-                     lambda s, e, sel: model.kernel_mass(s, e, sig[sel], q)[0], n_theta)
+    if ext is None:
+        Mt = cell_masses(cells, w.ev.x, w.ev.y, reach,
+                         lambda s, e, sel: model.kernel_mass(s, e, sig[sel], q)[0], n_theta)
+    else:
+        Mt = cell_masses(cells, w.ev.x, w.ev.y, reach * np.sqrt(ext.axis),
+                         ext.cell_mass_fn(sig, q), n_theta)
     Mb = cell_masses(cells, bg.x, bg.y, 5 * bg.bw,
                      lambda s, e, sel: geo.gaussian_mass(s, e, bg.bw[sel]), n_theta)
     k = P["A"] * np.exp(P["alpha"] * w.m)
+    if ext is not None:
+        k = k * np.exp(ext.fixed_logpsi)
     table = model._taper_table(P["c"], P["p"], P["tau"]) if "tau" in P else None
     days = np.diff(day_edges)
     E_trig = np.zeros((len(cells), len(days)))
@@ -97,6 +107,8 @@ def expected_counts(P, w, bg, cells, day_edges, factors=None, mode=None, n_theta
         ed = day_edges[s:s + 201]
         lag = np.clip(ed[None, :] - w.ev.t[:, None], 0, None)
         dG = np.diff(model.time_cdf(P, lag, table), axis=1)        # (n_trig, chunk)
+        if day_ahead:
+            dG = np.where(w.ev.t[:, None] < ed[None, :-1], dG, 0.0)
         E_trig[:, s:s + 200] = Mt.T @ (k[:, None] * dG)
     E_bg = np.outer(P["mu"] / bg.T * (Mb.T @ bg.phi), days)
     if factors is not None:

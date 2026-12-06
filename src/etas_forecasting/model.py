@@ -403,7 +403,7 @@ class Background:
 
 
 def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print, periods=None,
-        fixed=None):
+        fixed=None, ext=None):
     """Alternates smoothing and maximum likelihood until phi settles.
 
     Args:
@@ -417,6 +417,10 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print, period
         log: Line logger.
         periods: Optional Periods, one background factor per period.
         fixed: Optional dict of parameters held at the given values (profile fits).
+        ext: Optional extension with extra parameters after the eight ETAS ones (untapered
+            kernel, no periods): attributes names, bounds, init, and methods
+            objective(theta, w, u_t, bg_count), parts(theta, w, u_t), named(extra).
+            seqmodel.Extension is one.
 
     Returns:
         dict with theta, params, nll, rounds, converged, and per-round history.
@@ -431,12 +435,20 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print, period
         for name in fixed:
             i = names.index(name)
             bounds[i] = (theta[i], theta[i])
+    if ext is not None:
+        if tapered or periods is not None:
+            raise ValueError("an extension needs the untapered kernel and no periods")
+        theta = np.r_[theta, ext.init]
+        bounds += list(ext.bounds)
+        names += tuple(ext.names)
     if periods is not None:
         theta = np.r_[theta, np.zeros(periods.K - 1)]
         bounds += [(np.log(0.05), np.log(20.0))] * (periods.K - 1)
         names += tuple(f"r{k}" for k in range(1, periods.K))
 
     def obj(th, u_t):
+        if ext is not None:
+            return ext.objective(th, w, u_t, bg.expected(w.t2 - w.t1))
         if periods is None:
             return objective(th, w, u_t, bg.expected(w.t2 - w.t1))
         return objective_periods(th, w, u_t, bg.expected(1.0), periods, nb)
@@ -445,6 +457,8 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print, period
         P = from_theta(th[:nb])
         if periods is not None:
             P.update({f"r{k}": float(v) for k, v in enumerate(periods.factors(th, nb)[1:], 1)})
+        if ext is not None:
+            P.update(ext.named(th[nb:]))
         return P
     Z = bg.kernel_matrix(w.x_t, w.y_t)
     history, converged, rnd = [], False, 0
@@ -468,7 +482,8 @@ def fit(w, bg, init=None, outer_max=25, tol=1e-3, maxiter=500, log=print, period
         res = minimize(fun, theta, jac=True, method="L-BFGS-B", bounds=bounds, callback=cb,
                        options={"maxiter": maxiter, "ftol": 1e-12, "gtol": 1e-6})
         theta = res.x
-        bpart, tpart = intensity_parts(theta, w, u_t, periods)
+        bpart, tpart = (ext.parts(theta, w, u_t) if ext is not None
+                        else intensity_parts(theta, w, u_t, periods))
         phi_new = bpart / (bpart + tpart)
         change = float(np.max(np.abs(phi_new - bg.phi)))
         bg.phi = phi_new
