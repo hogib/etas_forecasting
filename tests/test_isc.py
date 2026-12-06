@@ -60,3 +60,24 @@ def test_chunks_end_exactly_at_the_end():
     e = isc.chunk_edges("2015-12-01", "2016-01-01", 14)
     assert e[0] == np.datetime64("2015-12-01") and e[-1] == np.datetime64("2016-01-01")
     assert "endtime=2015-12-31T23:59:59" in isc.query_url(e[-2], e[-1], (25, 46, 35, 43), 2.9)
+
+
+def test_scale_shift_recovers_a_planted_offset():
+    rng = np.random.default_rng(2)
+    rows = []
+    for year, typ, off in ((2012, "Ml", 0.1), (2013, "Ml", 0.1), (2014, "ML", -0.2), (2014, "Mw", 0.1)):
+        isk = rng.uniform(3.0, 4.5, 400)
+        rows.append(pd.DataFrame({"dt": pd.Timestamp(f"{year}-06-01"), "afad_type": typ,
+                                  "isk_ml": isk, "afad_mag": isk + off + rng.normal(0, 0.05, 400)}))
+    out = {(r["year"], r["type"]): r["shift"] for r in isc.scale_shift(pd.concat(rows), years=(2014,))}
+    assert out[(2014, "Ml")] == pytest.approx(0.3, abs=0.02)
+    assert out[(2014, "Mw")] == pytest.approx(0.0, abs=0.02)
+
+
+def test_magnitude_adjustment_hits_only_the_type_and_dates():
+    from etas_forecasting import catalog
+    df = pd.DataFrame({"Magnitude": [3.2, 3.2, 3.2], "Type": ["ML", "Ml", "ML"],
+                       "dt": pd.to_datetime(["2014-02-01", "2014-02-01", "2013-12-31"])})
+    m = catalog.adjusted_magnitudes(df, catalog.parse_adjust("ML:0.3:2014-01-01"))
+    assert list(m) == [3.5, 3.2, 3.2]
+    assert list(catalog.adjusted_magnitudes(df, None)) == [3.2, 3.2, 3.2]

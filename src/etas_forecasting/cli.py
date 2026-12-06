@@ -332,10 +332,10 @@ def areas_cmd(a):
     return 0
 
 
-def _forward_window(st, region, end, allow_validation):
+def _forward_window(st, region, end, allow_validation, adjust=None):
     """The fit's window extended to `end`: later events are targets and triggers, nothing is refitted."""
     ev = catalog.load(st.catalog, st.mag_min, st.burn_start, np.datetime64(end), region,
-                      allow_validation=allow_validation)
+                      allow_validation=allow_validation, adjust=adjust)
     return model.Window(ev, st.mag_min, float(protocol.to_days(np.datetime64(st.fit_start))),
                         float(protocol.to_days(np.datetime64(end))), region, st.n_theta)
 
@@ -380,7 +380,10 @@ def labels_cmd(a):
             print("a fit with yearly factors has no factor for later years; not run forward",
                   file=sys.stderr)
             return 1
-        w = _forward_window(st, region, end, a.allow_validation)
+        w = _forward_window(st, region, end, a.allow_validation, catalog.parse_adjust(a.mag_adjust))
+    elif a.mag_adjust:
+        print("--mag-adjust is for a forward run only", file=sys.stderr)
+        return 1
     days = pd.date_range(st.fit_start, end, freq="D")
     n_fit = int((days[:-1] < pd.Timestamp(st.fit_end)).sum())
     edges = protocol.to_days(days.to_numpy("datetime64[s]")).astype(float)
@@ -432,7 +435,7 @@ def labels_cmd(a):
     pd.DataFrame(cells).to_csv(out / "cells.csv", index=False)
     _write_json(out / "diagnostics.json", {**diag, "per_year": per_year})
     _provenance(out, {"run": str(run), "fit_settings": s["settings"], "end": str(end),
-                      "allow_validation": bool(a.allow_validation),
+                      "allow_validation": bool(a.allow_validation), "mag_adjust": a.mag_adjust,
                       "catalog_sha256": catalog.sha256(st.catalog),
                       "outputs": ["labels.npz", "cells.csv", "diagnostics.json"]})
     if O.sum() == 0:
@@ -456,7 +459,8 @@ def val_check_cmd(a):
 
     # C2e: background and triggered parts of the training fit at each event on a kept cell-day.
     s, st_fit, region, _, bg = _rebuild_fit(Path(prov["run"]))
-    w = _forward_window(st_fit, region, str(end), True)
+    adjust = catalog.parse_adjust(prov.get("mag_adjust"))
+    w = _forward_window(st_fit, region, str(end), True, adjust)
     edges = protocol.to_days(pd.date_range(st.fit_start, str(end), freq="D")
                              .to_numpy("datetime64[s]")).astype(float)
     ci, di = labels.event_cells(w, cells, edges)
@@ -476,7 +480,8 @@ def val_check_cmd(a):
     box = protocol.TARGET_BOX
     df = df[(df["dt"] >= pd.Timestamp(st.fit_start)) & (df["dt"] < pd.Timestamp(str(end)))
             & df["Longitude"].between(box[0], box[1]) & df["Latitude"].between(box[2], box[3])]
-    df = df[np.round(df["Magnitude"].to_numpy(float), 1) >= st.mag_min - 1e-9]
+    df = df.assign(Magnitude=catalog.adjusted_magnitudes(df, adjust))
+    df = df[df["Magnitude"].to_numpy(float) >= st.mag_min - 1e-9]
     mags = []
     for year, g in df.groupby(df["dt"].dt.year):
         m = np.round(g["Magnitude"].to_numpy(float), 1)
@@ -510,7 +515,8 @@ def val_check_cmd(a):
               f"triggered share {s_['triggered_share_at_events']:.2f}  gain over background-only "
               f"{s_['gain_per_event_etas_over_background_only']:.2f}  b {b_year[y]:.2f}")
     print(json.dumps(ver, indent=2))
-    _write_json(out / "valcheck.json", {"per_year": stats, "magnitudes": mags, **ver})
+    _write_json(out / "valcheck.json", {"per_year": stats, "magnitudes": mags, "mag_adjust":
+                                        prov.get("mag_adjust"), **ver})
     _provenance(out, {"labels": str(lab_dir), "labels_sha256": catalog.sha256(lab_dir / "labels.npz"),
                       "catalog": st.catalog, "catalog_sha256": catalog.sha256(st.catalog),
                       "window": a.window, "outputs": ["valcheck.json"]})
@@ -632,7 +638,11 @@ def mag_compare_cmd(a):
                "with_isk_ml": int(pairs["isk_ml"].notna().sum()),
                "afad_magnitude_equal_to_isc_afad_entry": float(pairs["same_as_isc"].mean()),
                "isc_events_with_two_afad_magnitudes": int((pairs["isc_afad_n"] > 1).sum()),
-               "matched_by_year": yr.value_counts().sort_index().to_dict()}
+               "matched_by_year": yr.value_counts().sort_index().to_dict(),
+               "scale_shift": isc.scale_shift(pairs)}
+    for r in summary["scale_shift"]:
+        print(f"{r['year']} {r['type']} (ISK {r['isk_range']}): {r['n']} events, shift to the "
+              f"2012-2013 Ml scale {r['shift']:+.3f}")
     print(json.dumps(summary, indent=2, default=int))
     with pd.option_context("display.width", 200, "display.max_rows", 200):
         print(tab.round(3).to_string(index=False))
@@ -781,6 +791,8 @@ def main(argv=None):
     lb.add_argument("--end", help="run the fit forward to this date (default: the fit's end)")
     lb.add_argument("--allow-validation", action="store_true",
                     help="open 2014-2015 for --end; the test years stay refused")
+    lb.add_argument("--mag-adjust", metavar="TYPE:SHIFT:FROM",
+                    help="diagnostic: add SHIFT to magnitudes of TYPE from FROM in the forward run")
     lb.set_defaults(func=labels_cmd)
 
     vc = sub.add_parser("val-check")

@@ -52,8 +52,29 @@ def read_afad(path):
     return df[df["dt"].notna()].reset_index(drop=True), bad
 
 
+def parse_adjust(spec):
+    """'TYPE:SHIFT:FROM' (e.g. 'ML:0.3:2014-01-01') as (type, shift, from), or None."""
+    if not spec:
+        return None
+    t, shift, start = spec.split(":")
+    return t, float(shift), start
+
+
+def adjusted_magnitudes(df, adjust):
+    """Magnitudes rounded to 0.1, with `shift` added to events of exactly `type` from `from` on.
+
+    A diagnostic of the magnitude scale only; no documented fit uses it.
+    """
+    mag = df["Magnitude"].to_numpy(float).copy()
+    if adjust is not None:
+        t, shift, start = adjust
+        sel = (df["Type"].astype(str).to_numpy() == t) & (df["dt"] >= pd.Timestamp(start)).to_numpy()
+        mag[sel] += shift
+    return np.round(mag, 1)
+
+
 def load(path, mag_min, start, end, region, aux_box=protocol.AUX_BOX, allow_heldout=False,
-         allow_validation=False):
+         allow_validation=False, adjust=None):
     """Events of magnitude >= mag_min in the auxiliary box, start <= t < end.
 
     Args:
@@ -64,6 +85,7 @@ def load(path, mag_min, start, end, region, aux_box=protocol.AUX_BOX, allow_held
         aux_box: (lon0, lon1, lat0, lat1) of events kept as triggers.
         allow_heldout: Lifts the guard on windows after the training years.
         allow_validation: Opens the validation years only; the test years stay refused.
+        adjust: Optional (type, shift, from) of parse_adjust.
 
     Returns:
         Events.
@@ -72,7 +94,7 @@ def load(path, mag_min, start, end, region, aux_box=protocol.AUX_BOX, allow_held
     df, _ = read_afad(path)
     dt = df["dt"].to_numpy("datetime64[s]")
     lon, lat = df["Longitude"].to_numpy(float), df["Latitude"].to_numpy(float)
-    mag = np.round(df["Magnitude"].to_numpy(float), 1)
+    mag = adjusted_magnitudes(df, adjust)
     keep = ((dt >= np.datetime64(start)) & (dt < np.datetime64(end))
             & (mag >= mag_min - 1e-9)
             & (lon >= aux_box[0]) & (lon <= aux_box[1])

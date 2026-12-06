@@ -166,3 +166,41 @@ def offsets(pairs, bins=(3.0, 3.5, 4.0, 4.5, 6.0), years=None):
                       "se": g.std() / np.sqrt(g.size())}).reset_index()
     t["bin"] = t["bin"].astype(str)
     return t
+
+
+def scale_shift(pairs, years=(2014, 2015), ref_years=(2012, 2013),
+                bins=(3.0, 3.25, 3.5, 3.75, 4.0, 4.5, 6.0), ranges=None):
+    """What to add to AFAD's magnitudes of each type and year to put them on the reference scale.
+
+    For an ISK bin b, shift_b = mean(AFAD - ISK | reference years, Ml) - mean(AFAD - ISK | year, type);
+    the shift of a type and year is the mean of shift_b over the bins in its range, weighted by the
+    events of that type and year. Positive: the type reads lower than AFAD's Ml of the reference years.
+
+    Args:
+        ranges: ISK range per type, default Ml (3.0, 3.75) and Mw (3.5, 6.0), where each type has
+            enough events.
+
+    Returns:
+        List of dicts: year, type, isk_range, n, shift, and the per-bin rows.
+    """
+    ranges = ranges or {"Ml": (3.0, 3.75), "Mw": (3.5, 6.0)}
+    p = pairs.dropna(subset=["isk_ml"]).copy()
+    p["year"] = pd.to_datetime(p["dt"]).dt.year
+    p["group"] = np.where(is_mw(p["afad_type"]), "Mw", "Ml")
+    p["bin"] = pd.cut(p["isk_ml"], bins, right=False)
+    p["d"] = p["afad_mag"] - p["isk_ml"]
+    ref = p[p["year"].isin(ref_years) & (p["group"] == "Ml")].groupby("bin", observed=True)["d"].mean()
+    out = []
+    for y in years:
+        for grp, (lo, hi) in ranges.items():
+            q = p[(p["year"] == y) & (p["group"] == grp) & (p["isk_ml"] >= lo) & (p["isk_ml"] < hi)]
+            g = q.groupby("bin", observed=True)["d"].agg(["size", "mean"])
+            g = g[g.index.isin(ref.index)]
+            if g["size"].sum() == 0:
+                continue
+            sh = ref.reindex(g.index) - g["mean"]
+            out.append({"year": int(y), "type": grp, "isk_range": [lo, hi], "n": int(g["size"].sum()),
+                        "shift": float(np.average(sh, weights=g["size"])),
+                        "bins": [{"bin": str(b), "n": int(n), "shift": float(v)}
+                                 for b, n, v in zip(g.index, g["size"], sh)]})
+    return out
