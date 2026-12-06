@@ -712,6 +712,112 @@ def mag_compare_cmd(a):
     return 0
 
 
+def csep_cmd(a):
+    """Pseudo-prospective N, L, S and T tests of one or more fits on the training years after their
+    fit window, against the smoothed Poisson model (prospective.py). Nothing is refitted."""
+    from etas_forecasting import prospective
+    out = _fresh_dir(a.out)
+    log = _logger(out / "csep.log")
+    end = np.datetime64(a.end)
+    protocol.check_end(end)
+    runs = [Path(r) for r in a.run]
+    fits = [_rebuild_fit(r) for r in runs]
+    s0, st0, region, wf0, bg0 = fits[0]
+    keys = ("catalog", "mag_min", "burn_start", "fit_start", "fit_end", "n_p", "eps", "n_theta")
+    for r, (s, st, *_) in zip(runs, fits):
+        if any(getattr(st, k) != getattr(st0, k) for k in keys):
+            log(f"{r} differs from {runs[0]} in {keys}; not compared")
+            return 1
+        if "r1" in s["params"] or "tau" in s["params"]:
+            log(f"{r}: fits with yearly factors or taper are not scored here")
+            return 1
+    ev = catalog.load(st0.catalog, st0.mag_min, st0.burn_start, end, region)
+    t1, t2 = float(protocol.to_days(np.datetime64(st0.fit_end))), float(protocol.to_days(end))
+    w = model.Window(ev, st0.mag_min, t1, t2, region, st0.n_theta)
+    if w.n_t == 0:
+        log("no events in the scoring window")
+        return 1
+    cells = labels.cells_in_box()
+    days = pd.date_range(st0.fit_end, a.end, freq="D")
+    edges = protocol.to_days(days.to_numpy("datetime64[s]")).astype(float)
+    O, outside = labels.observed_counts(w, cells, edges)
+    log(f"scoring [{st0.fit_end}, {a.end}): {w.n_t} target events, {O.sum()} in cells, {outside} outside; "
+        f"{len(cells)} cells x {O.shape[1]} days")
+
+    # The smoothed Poisson model of the template score: all fitted events, weight one.
+    ones = np.ones(wf0.n_t)
+    mu0 = wf0.n_t / bg0.expected(wf0.t2 - wf0.t1, phi=ones)
+    Mb = labels.cell_masses(cells, bg0.x, bg0.y, 5 * bg0.bw,
+                            lambda s_, e_, sel: geo.gaussian_mass(s_, e_, bg0.bw[sel]), st0.n_theta)
+    forecasts = {"poisson": np.outer(mu0 / bg0.T * Mb.sum(0), np.diff(edges))}
+    ll_p = float(np.sum(np.log(mu0 * bg0.density(w.x_t, w.y_t, phi=ones)))
+                 - mu0 * bg0.expected(t2 - t1, phi=ones))
+    continuous = {"poisson": {"loglik": ll_p, "expected": float(mu0 * bg0.expected(t2 - t1, phi=ones))}}
+    for r, (s, st, _, wf, bg) in zip(runs, fits):
+        t0 = time.time()
+        P = s["params"]
+        ext = _extension(s, w)
+        Eb, Et = labels.expected_counts(P, w, bg, cells, edges, n_theta=st.n_theta, ext=ext,
+                                        day_ahead=True)
+        forecasts[r.name] = Eb + Et
+        theta = model.to_theta({n: P[n] for n in model.NAMES})
+        u_t = bg.density(w.x_t, w.y_t)
+        f = (ext.objective(theta, w, u_t, bg.expected(t2 - t1))[0] if ext is not None
+             else model.objective(theta, w, u_t, bg.expected(t2 - t1))[0])
+        bpart, tpart = (ext.parts(theta, w, u_t) if ext is not None
+                        else model.intensity_parts(theta, w, u_t))
+        continuous[r.name] = {"loglik": -float(f), "info_gain_per_event_over_poisson":
+                              (-float(f) - ll_p) / w.n_t,
+                              "expected": float(np.sum(np.log(bpart + tpart)) + f)}
+        log(f"{r.name}: day-ahead forecast {forecasts[r.name].sum():.1f} events; continuous score "
+            f"{-f:.1f}, gain over Poisson {continuous[r.name]['info_gain_per_event_over_poisson']:.3f} "
+            f"nats/event ({time.time() - t0:.0f} s)")
+
+    rng = np.random.default_rng(a.seed)
+    years = sorted(set(days[:-1].year))
+    segments = {f"{st0.fit_end}..{a.end}": np.ones(O.shape[1], bool)}
+    if len(years) > 1:
+        segments.update({str(y): days[:-1].year.to_numpy() == y for y in years})
+    names = list(forecasts)
+    result = {"window": [str(st0.fit_end), str(a.end)], "runs": [str(r) for r in runs],
+              "n_sim": a.n_sim, "seed": a.seed, "continuous": continuous, "segments": {}}
+    for seg, sel in segments.items():
+        Os = O[:, sel]
+        res = {"events": int(Os.sum()), "tests": {}, "t_vs_poisson": {}, "t_vs_first": {}}
+        for n in names:
+            res["tests"][n] = prospective.all_tests(Os, forecasts[n][:, sel], rng, a.n_sim)
+            if n != "poisson":
+                res["t_vs_poisson"][n] = prospective.t_test(Os, forecasts[n][:, sel],
+                                                            forecasts["poisson"][:, sel])
+            if n not in ("poisson", names[1]):
+                res["t_vs_first"][n] = prospective.t_test(Os, forecasts[n][:, sel],
+                                                          forecasts[names[1]][:, sel])
+            t = res["tests"][n]
+            log(f"{seg} {n}: N {t['N']['observed']}/{t['N']['forecast']:.1f} (d1 {t['N']['delta1']:.3f}, "
+                f"d2 {t['N']['delta2']:.3f}); L gamma {t['L']['gamma']:.3f}; S zeta {t['S']['zeta']:.3f}"
+                + (f"; T vs Poisson {res['t_vs_poisson'][n]['info_gain_per_event']:.3f} "
+                   f"(t {res['t_vs_poisson'][n]['t']:.1f})" if n != "poisson" else ""))
+        result["segments"][seg] = res
+    months = pd.date_range(str(st0.fit_end), str(a.end), freq="MS")
+    mi = np.searchsorted(months.to_numpy("datetime64[D]"), days[:-1].to_numpy("datetime64[D]"),
+                         side="right") - 1
+    result["monthly"] = {"month_start": [str(m.date()) for m in months[:-1]],
+                         "observed": np.bincount(mi, O.sum(0), minlength=len(months) - 1).tolist(),
+                         **{n: np.bincount(mi, forecasts[n].sum(0), minlength=len(months) - 1).tolist()
+                            for n in names}}
+    tmp = out / "forecasts.tmp.npz"
+    np.savez_compressed(tmp, cells=np.array([c["cell"] for c in cells]),
+                        days=np.array([str(d.date()) for d in days[:-1]]), observed=O.astype(np.int16),
+                        **{n: forecasts[n].astype(np.float32) for n in names})
+    tmp.replace(out / "forecasts.npz")
+    _write_json(out / "csep.json", result)
+    _provenance(out, {"runs": [str(r) for r in runs], "end": str(end),
+                      "catalog_sha256": catalog.sha256(st0.catalog),
+                      "fit_sha256": {str(r): catalog.sha256(r / "fit.json") for r in runs},
+                      "outputs": ["csep.json", "forecasts.npz", "csep.log"]})
+    return 0
+
+
 def plot_cmd(a):
     import matplotlib
     matplotlib.use("Agg")
@@ -883,6 +989,15 @@ def main(argv=None):
     mc.add_argument("--mag-min", type=float, default=3.0)
     mc.add_argument("--out", required=True)
     mc.set_defaults(func=mag_compare_cmd)
+
+    cs = sub.add_parser("csep", help="pseudo-prospective N, L, S, T tests inside the training years")
+    cs.add_argument("--run", action="append", required=True,
+                    help="fit run; repeat to compare (same fit window and settings)")
+    cs.add_argument("--end", required=True)
+    cs.add_argument("--n-sim", type=int, default=1000)
+    cs.add_argument("--seed", type=int, default=20261206)
+    cs.add_argument("--out", required=True)
+    cs.set_defaults(func=csep_cmd)
 
     a = p.parse_args(argv)
     return a.func(a)
