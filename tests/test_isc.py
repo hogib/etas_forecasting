@@ -81,3 +81,15 @@ def test_magnitude_adjustment_hits_only_the_type_and_dates():
     m = catalog.adjusted_magnitudes(df, catalog.parse_adjust("ML:0.3:2014-01-01"))
     assert list(m) == [3.5, 3.2, 3.2]
     assert list(catalog.adjusted_magnitudes(df, None)) == [3.2, 3.2, 3.2]
+
+
+def test_agency_offsets_finds_a_step_of_the_reference():
+    rows = []
+    for k, year in enumerate((2013, 2014)):
+        for e in range(30):
+            ev = f"{year}{e}"
+            rows += [{"isc_evid": ev, "time": f"{year}-05-01T00:00:00", "author": "ISK", "mag_type": "ML",
+                      "mag": 3.5 + 0.1 * k}, {"isc_evid": ev, "time": f"{year}-05-01T00:00:00",
+                                              "author": "ATH", "mag_type": "ML", "mag": 3.3}]
+    out = {r["year"]: r["mean"] for r in isc.agency_offsets(pd.DataFrame(rows), others=(("ATH", "ML"),))}
+    assert out[2013] == pytest.approx(0.2) and out[2014] == pytest.approx(0.3)

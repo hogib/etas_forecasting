@@ -753,7 +753,9 @@ def mag_compare_cmd(a):
                "afad_magnitude_equal_to_isc_afad_entry": float(pairs["same_as_isc"].mean()),
                "isc_events_with_two_afad_magnitudes": int((pairs["isc_afad_n"] > 1).sum()),
                "matched_by_year": yr.value_counts().sort_index().to_dict(),
-               "scale_shift": isc.scale_shift(pairs)}
+               "scale_shift": isc.scale_shift(pairs), "reference_check": isc.agency_offsets(rows)}
+    for r in summary["reference_check"]:
+        print(f"ISK ML - {r['other']} {r['year']}: {r['n']} events, mean {r['mean']:+.3f}")
     for r in summary["scale_shift"]:
         print(f"{r['year']} {r['type']} (ISK {r['isk_range']}): {r['n']} events, shift to the "
               f"2012-2013 Ml scale {r['shift']:+.3f}")

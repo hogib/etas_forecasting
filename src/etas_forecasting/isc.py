@@ -204,3 +204,23 @@ def scale_shift(pairs, years=(2014, 2015), ref_years=(2012, 2013),
                         "bins": [{"bin": str(b), "n": int(n), "shift": float(v)}
                                  for b, n, v in zip(g.index, g["size"], sh)]})
     return out
+
+
+def agency_offsets(rows, ref="ISK", others=(("ATH", "ML"), ("THE", "ML"), ("ISC", "MB")), min_ref=3.0):
+    """Median and mean of the reference agency's local magnitude minus another agency's magnitude,
+    per year, on the ISC events that carry both (reference magnitude min_ref or more). A step in
+    one year that all comparisons share points to the reference."""
+    r = rows.copy()
+    r["year"] = pd.to_datetime(r["time"]).dt.year
+    r["mt"] = r["mag_type"].str.upper()
+    yr = r.groupby("isc_evid")["year"].first()
+    base = r[(r["author"] == ref) & (r["mt"] == "ML")].groupby("isc_evid")["mag"].first()
+    out = []
+    for agency, mtype in others:
+        o = r[(r["author"] == agency) & (r["mt"] == mtype)].groupby("isc_evid")["mag"].first()
+        d = (base - o).dropna()
+        d = d[base.reindex(d.index) >= min_ref]
+        for y, g in d.groupby(yr.reindex(d.index)):
+            out.append({"other": f"{agency} {mtype}", "year": int(y), "n": int(len(g)),
+                        "median": float(g.median()), "mean": float(g.mean())})
+    return out
