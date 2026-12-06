@@ -566,6 +566,86 @@ def sequences_cmd(a):
     return 0
 
 
+def fetch_isc_cmd(a):
+    """Downloads ISC Bulletin magnitudes (all agencies) for the auxiliary box, in chunks of 14 days."""
+    from etas_forecasting import isc
+    end = np.datetime64(a.end)
+    protocol.check_end(end, allow_validation=True)
+    out = _fresh_dir(a.out)
+    log = _logger(out / "fetch.log")
+    raw_dir = out / "raw"
+    raw_dir.mkdir(exist_ok=True)
+    edges = isc.chunk_edges(a.start, a.end, a.days)
+    chunks, frames, t0 = [], [], time.time()
+    for k, (c0, c1) in enumerate(zip(edges[:-1], edges[1:])):
+        f = raw_dir / f"{c0}.xml"
+        url = isc.query_url(c0, c1, protocol.AUX_BOX, a.min_mag)
+        if f.exists():
+            raw = f.read_bytes()
+        else:
+            url, raw = isc.fetch(c0, c1, protocol.AUX_BOX, a.min_mag)
+            tmp = f.with_suffix(".tmp")
+            tmp.write_bytes(raw)
+            tmp.replace(f)
+        df = isc.parse(raw)
+        frames.append(df)
+        chunks.append({"start": str(c0), "end": str(c1), "url": url, "bytes": len(raw),
+                       "sha256": isc.sha256_bytes(raw), "events": int(df["isc_evid"].nunique())})
+        dt_ = (time.time() - t0) / (k + 1)
+        log(f"chunk {k + 1}/{len(edges) - 1} {c0}: {chunks[-1]['events']} events, "
+            f"{len(raw) / 1e6:.2f} MB  {dt_:.1f} s/chunk  ETA {dt_ * (len(edges) - 2 - k):.0f} s")
+    allrows = pd.concat(frames, ignore_index=True).drop_duplicates()
+    if allrows.empty:
+        log("no events fetched")
+        return 1
+    allrows.to_csv(out / "magnitudes.csv.tmp", index=False)
+    (out / "magnitudes.csv.tmp").replace(out / "magnitudes.csv")
+    _provenance(out, {"service": isc.URL, "box": protocol.AUX_BOX, "start": a.start, "end": a.end,
+                      "min_mag": a.min_mag, "chunk_days": a.days, "chunks": chunks,
+                      "fetched_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+                      "outputs": ["magnitudes.csv", "raw/*.xml", "fetch.log"]})
+    log(f"wrote {out}: {allrows['isc_evid'].nunique()} events, {len(allrows)} magnitudes")
+    return 0
+
+
+def mag_compare_cmd(a):
+    """AFAD minus ISK local magnitude per year and AFAD type, on events matched to the ISC Bulletin."""
+    from etas_forecasting import isc
+    out = _fresh_dir(a.out)
+    src = Path(a.isc)
+    prov = json.loads((src / "provenance.json").read_text())
+    end = np.datetime64(prov["end"])
+    protocol.check_end(end, allow_validation=True)
+    rows = pd.read_csv(src / "magnitudes.csv", dtype={"isc_evid": str})
+    df, _ = catalog.read_afad(a.catalog)
+    box = protocol.TARGET_BOX
+    df = df[(df["dt"] >= pd.Timestamp(prov["start"])) & (df["dt"] < pd.Timestamp(str(end)))
+            & df["Longitude"].between(box[0], box[1]) & df["Latitude"].between(box[2], box[3])
+            & (np.round(df["Magnitude"].to_numpy(float), 1) >= a.mag_min - 1e-9)].reset_index(drop=True)
+    pairs, unmatched = isc.match(df, rows)
+    pairs["same_as_isc"] = np.isclose(pairs["afad_mag"], pairs["isc_afad_mag"].round(1))
+    pairs.to_csv(out / "pairs.csv", index=False)
+    tab = isc.offsets(pairs)
+    tab.to_csv(out / "offsets.csv", index=False)
+    yr = pd.to_datetime(pairs["dt"]).dt.year
+    summary = {"afad_events": len(df), "matched": len(pairs), "unmatched": unmatched,
+               "with_isk_ml": int(pairs["isk_ml"].notna().sum()),
+               "afad_magnitude_equal_to_isc_afad_entry": float(pairs["same_as_isc"].mean()),
+               "isc_events_with_two_afad_magnitudes": int((pairs["isc_afad_n"] > 1).sum()),
+               "matched_by_year": yr.value_counts().sort_index().to_dict()}
+    print(json.dumps(summary, indent=2, default=int))
+    with pd.option_context("display.width", 200, "display.max_rows", 200):
+        print(tab.round(3).to_string(index=False))
+    _write_json(out / "summary.json", summary)
+    _provenance(out, {"isc": str(src), "isc_magnitudes_sha256": catalog.sha256(src / "magnitudes.csv"),
+                      "catalog": a.catalog, "catalog_sha256": catalog.sha256(a.catalog),
+                      "mag_min": a.mag_min, "outputs": ["pairs.csv", "offsets.csv", "summary.json"]})
+    if pairs.empty:
+        print("no AFAD event matched", file=sys.stderr)
+        return 1
+    return 0
+
+
 def plot_cmd(a):
     import matplotlib
     matplotlib.use("Agg")
@@ -716,6 +796,21 @@ def main(argv=None):
     sq.add_argument("--days", type=float, default=labels.MASK_DAYS)
     sq.add_argument("--out", required=True)
     sq.set_defaults(func=sequences_cmd)
+
+    fi = sub.add_parser("fetch-isc", help="ISC Bulletin magnitudes of all agencies (to 2016-01-01 at most)")
+    fi.add_argument("--start", default="2012-01-01")
+    fi.add_argument("--end", default=str(protocol.TEST_START))
+    fi.add_argument("--min-mag", type=float, default=2.9)
+    fi.add_argument("--days", type=int, default=14)
+    fi.add_argument("--out", required=True)
+    fi.set_defaults(func=fetch_isc_cmd)
+
+    mc = sub.add_parser("mag-compare", help="AFAD minus ISK magnitude by year and AFAD type")
+    mc.add_argument("--isc", required=True, help="output folder of fetch-isc")
+    mc.add_argument("--catalog", required=True)
+    mc.add_argument("--mag-min", type=float, default=3.0)
+    mc.add_argument("--out", required=True)
+    mc.set_defaults(func=mag_compare_cmd)
 
     a = p.parse_args(argv)
     return a.func(a)
