@@ -63,7 +63,8 @@ def cell_masses(cells, x, y, reach_km, mass_fn, n_theta=72):
             continue
         reg = geo.Region.box((c["lon0"], c["lon1"], c["lat0"], c["lat1"]))
         start, end = reg.ray_segments(x[sel], y[sel], n_theta)
-        M[sel, k] = mass_fn(start, end, sel)
+        M[sel, k] = (mass_fn(start, end, sel, c) if getattr(mass_fn, "wants_cell", False)
+                     else mass_fn(start, end, sel))
     return M
 
 

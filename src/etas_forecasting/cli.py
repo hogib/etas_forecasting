@@ -132,7 +132,17 @@ def fit_cmd(a):
     fixed = {k: float(v) for k, v in (kv.split("=") for kv in a.fix or [])}
     if fixed:
         log(f"held fixed: {fixed}")
-    ext, heads = None, None
+    ext, heads, coulomb_info = None, None, None
+    if a.coulomb_gcmt and (a.seq_productivity or a.seq_aniso):
+        log("--coulomb-gcmt and the sequence extensions exclude each other")
+        return 1
+    if a.coulomb_gcmt:
+        if a.taper or periods is not None:
+            log("the Coulomb kernel needs the untapered kernel and no yearly factors")
+            return 1
+        ext, coulomb_info = _coulomb_setup(w, ev, t1, t2, region, a.coulomb_gcmt, log, a.threads)
+        if ext is None:
+            return 1
     if a.seq_productivity or a.seq_aniso:
         if a.taper or periods is not None:
             log("sequence extensions need the untapered kernel and no yearly factors")
@@ -208,7 +218,15 @@ def fit_cmd(a):
         "transformed_time_total": float(Lam[-1]), "ks_interevent_exp": {
             "statistic": float(ks.statistic), "pvalue": float(ks.pvalue)},
     }
-    if ext is not None:
+    if coulomb_info is not None:
+        summary["coulomb"] = coulomb_info
+        summary["n_parameters"] = len(res["theta"])
+        obs, exp_ = ext.parents(res["theta"], w, u_t)
+        summary["direct_aftershocks_of_sources"] = [
+            {"head": src["head"]["time"] if "time" in src["head"] else src["gcmt"]["time"],
+             "observed": float(obs[j]), "expected": float(exp_[j])}
+            for src, j in zip(ext.srcs, ext.src_ev)]
+    elif ext is not None:
         nb = len(model.NAMES)
         summary["sequences"] = seqmodel.heads_to_json(heads, res["theta"][nb:], ext.names)
         psi_t = np.exp(ext.logpsi(res["theta"][nb:]))[w.tgt]
@@ -241,11 +259,51 @@ def _rebuild_fit(run_dir):
     return s, st, region, w, bg
 
 
-def _extension(s, w):
-    """The sequence extension of a fit (psi held at the fitted values) on window w, or None."""
-    if "sequences" not in s:
-        return None
-    return seqmodel.Extension(w, seqmodel.heads_from_json(s["sequences"]))
+def _extension(s, w, threads=1):
+    """The extension of a fit on window w, its parameters held at the fitted values, or None."""
+    if "sequences" in s:
+        return seqmodel.Extension(w, seqmodel.heads_from_json(s["sequences"]))
+    if "coulomb" in s:
+        from etas_forecasting import coulomb
+        region = geo.Region.box(protocol.TARGET_BOX)
+        srcs = [c for c in s["coulomb"]["sources"] if c.get("gcmt") is not None]
+        grids = [coulomb.Grid(c, region, threads) for c in srcs]
+        return coulomb.CoulombExtension(w, srcs, grids, eps=s["params"]["eps"])
+    return None
+
+
+def _coulomb_setup(w, ev, t1, t2, region, gcmt_dir, log, threads=1):
+    """Sources, stress grids and the extension of the exploratory Coulomb kernel (coulomb.py)."""
+    from etas_forecasting import coulomb
+    files = sorted(Path(gcmt_dir).glob("*.ndk"))
+    if not files:
+        log(f"no ndk files in {gcmt_dir}")
+        return None, None
+    gcmt = pd.concat([coulomb.read_ndk(f) for f in files], ignore_index=True)
+    heads = seqmodel.define(ev, t1, t2, productivity=False, aniso=True)
+    srcs = coulomb.sources(heads, gcmt)
+    for c in srcs:
+        c["head"]["time"] = str(protocol.from_days(c["head"]["t"]))
+        if c["gcmt"] is None:
+            log(f"head {c['head']['time']} M{c['head']['mag']:.1f}: no GCMT match; isotropic")
+            continue
+        g = c["gcmt"]
+        log(f"head {c['head']['time']} M{c['head']['mag']:.1f}: GCMT {g['name']} Mw {g['mw']:.2f}, "
+            f"plane {c['strike']:.0f}/{c['dip']:.0f}/{c['rake']:.0f} ({c['plane_rule']}); "
+            f"L {c['length_km']:.1f} km, W {c['width_km']:.1f} km, slip {c['slip_m']:.2f} m, "
+            f"centre depth {c['depth_km']:.1f} km")
+    used = [c for c in srcs if c["gcmt"] is not None]
+    t0 = time.time()
+    grids = [coulomb.Grid(c, region, threads) for c in used]
+    for c, g in zip(used, grids):
+        c["grid_share_negative"] = float(g.neg.mean())
+    log(f"stress grids for {len(used)} sources in {time.time() - t0:.0f} s")
+    info = {"sources": srcs, "gcmt_files": {f.name: catalog.sha256(f) for f in files},
+            "gcmt_url_pattern": coulomb.GCMT_URL,
+            "settings": {k: getattr(coulomb, k) for k in (
+                "MATCH_S", "MATCH_KM", "TIE_DEG", "SCALING", "TOP_KM", "SHEAR_MOD", "MU_EFF",
+                "DEPTHS_KM", "THRESH_MPA", "NEAR_KM", "GRID_KM", "GRID_HALF_KM")}}
+    return coulomb.CoulombExtension(w, used, grids), info
 
 
 def score_cmd(a):
@@ -818,6 +876,48 @@ def csep_cmd(a):
     return 0
 
 
+def coulomb_check_cmd(a):
+    """Exploratory: events on the positive and negative Coulomb lobes of the M>=5.5 heads, against
+    the area of each lobe (training years; coulomb.hit_rate). Rupture sizes x0.5, x1 and x2."""
+    from etas_forecasting import coulomb
+    out = _fresh_dir(a.out)
+    log = _logger(out / "check.log")
+    region = geo.Region.box(protocol.TARGET_BOX)
+    end = np.datetime64(a.end)
+    t1 = float(protocol.to_days(np.datetime64(a.fit_start)))
+    t2 = float(protocol.to_days(end))
+    ev_fit = catalog.load(a.catalog, 3.5, a.burn_start, end, region)
+    files = sorted(Path(a.gcmt).glob("*.ndk"))
+    gcmt = pd.concat([coulomb.read_ndk(f) for f in files], ignore_index=True)
+    heads = seqmodel.define(ev_fit, t1, t2, productivity=False, aniso=True)
+    srcs = coulomb.sources(heads, gcmt)
+    rows = []
+    for mag in a.mags:
+        ev = catalog.load(a.catalog, mag, a.burn_start, end, region)
+        for c in srcs:
+            if c["gcmt"] is None:
+                continue
+            for f in (0.5, 1.0, 2.0):
+                sc = coulomb.scaled(c, f)
+                g = coulomb.Grid(sc, region, a.threads)
+                r = coulomb.hit_rate(sc, g, ev, t2, a.km, a.days)
+                rows.append({"head": str(protocol.from_days(c["head"]["t"])), "head_mag": c["head"]["mag"],
+                             "mag_min": mag, "rupture_factor": f, "plane": [c["strike"], c["dip"], c["rake"]],
+                             "plane_rule": c["plane_rule"], **r})
+                log(f"{rows[-1]['head'][:10]} M>={mag} x{f}: events neg/pos/neutral "
+                    f"{r['events']['negative']:.2f}/{r['events']['positive']:.2f}/{r['events']['neutral']:.2f} "
+                    f"(n {r['events']['n']}, {r['events_near_fault']} near the fault); area "
+                    f"{r['area']['negative']:.2f}/{r['area']['positive']:.2f}/{r['area']['neutral']:.2f}")
+    _write_json(out / "coulomb_check.json", {"sources": srcs, "rows": rows, "km": a.km, "days": a.days})
+    _provenance(out, {"catalog": a.catalog, "catalog_sha256": catalog.sha256(a.catalog),
+                      "gcmt_files": {f.name: catalog.sha256(f) for f in files},
+                      "outputs": ["coulomb_check.json", "check.log"]})
+    if not rows:
+        log("no source matched a GCMT event")
+        return 1
+    return 0
+
+
 def plot_cmd(a):
     import matplotlib
     matplotlib.use("Agg")
@@ -926,6 +1026,9 @@ def main(argv=None):
                    help="a free productivity factor per sequence of an M>=5.5 head (seqmodel.py)")
     f.add_argument("--seq-aniso", action="store_true",
                    help="kernel oriented along each sequence's aftershock zone (seqmodel.py)")
+    f.add_argument("--coulomb-gcmt", metavar="DIR",
+                   help="exploratory: Coulomb-modulated kernel of the M>=5.5 heads, GCMT ndk files in DIR")
+    f.add_argument("--threads", type=int, default=1, help="threads for the stress computation")
     f.add_argument("--fix", action="append", metavar="NAME=VALUE",
                    help="hold a parameter at a value (profile fits), e.g. --fix alpha=2.0")
     f.add_argument("--out", required=True)
@@ -998,6 +1101,19 @@ def main(argv=None):
     cs.add_argument("--seed", type=int, default=20261206)
     cs.add_argument("--out", required=True)
     cs.set_defaults(func=csep_cmd)
+
+    cc = sub.add_parser("coulomb-check", help="exploratory: events on Coulomb lobes against lobe area")
+    cc.add_argument("--catalog", required=True)
+    cc.add_argument("--gcmt", required=True, help="folder of GCMT ndk files")
+    cc.add_argument("--fit-start", default=str(protocol.TRAIN_START))
+    cc.add_argument("--end", default=str(protocol.VAL_START))
+    cc.add_argument("--burn-start", default="2007-01-01")
+    cc.add_argument("--mags", type=float, nargs="+", default=[3.5, 3.0])
+    cc.add_argument("--km", type=float, default=100.0)
+    cc.add_argument("--days", type=float, default=365.0)
+    cc.add_argument("--threads", type=int, default=1)
+    cc.add_argument("--out", required=True)
+    cc.set_defaults(func=coulomb_check_cmd)
 
     a = p.parse_args(argv)
     return a.func(a)
